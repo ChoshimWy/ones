@@ -1,4 +1,4 @@
-import { managedEvidenceFiles, supplementalEvidenceFiles, evidenceReasons, managedEvidenceReferences, parseManagedEvidence, requireEvidence, type EvidenceReason } from './domain/managed-evidence.ts'
+import { managedEvidenceFiles, evidenceReasons, managedEvidenceReferences, managedUnitTestCount, parseManagedEvidence, requireEvidence, type EvidenceReason } from './domain/managed-evidence.ts'
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
@@ -14,7 +14,7 @@ export class RepairEvidence {
   /// root 来源于受管安装或测试依赖注入；不接受外部 Bug/Agent 提供的根路径。
   constructor(private root = managedAppleEvidenceRoot) {}
   /// 固定文件无链接、同 UID、不可被其它用户写、有限大小；读取前后核对目录与文件身份。
-  private async read(run: string, name: 'evidence.json' | 'test-summary.json'): Promise<string> {
+  private async read(run: string, name: 'evidence.json' | 'test-summary.json' | 'tests.json'): Promise<string> {
     const directory = join(this.root,run), path = join(directory,name)
     const maxBytes = 20 * 1024 * 1024
     const parents = [this.root,directory]
@@ -44,28 +44,30 @@ export class RepairEvidence {
       return buffer.subarray(0,length).toString('utf8')
     } finally { await handle.close() }
   }
-  /// 绑定唯一受管任务；补充引用仅核对归属，不读取或用于判定通过。
+  /// 绑定唯一受管任务，先验证整次执行，再从明细证明单元测试子集。
   async project(report: RepairReport | undefined): Promise<RepairReport | undefined> {
+    // 无回执时没有可以投影的测试验收。
     if (!report) return report
     const original = {...report}
     delete original.acceptanceEvidence
     const explicit = 'reportVersion' in original ? original.validation.evidence : original.evidence
     const references = managedEvidenceReferences(explicit)
     const binding = 'reportVersion' in original && original.reportVersion === 3 ? original.validation.managedEvidence : undefined
+    // 非受管报告继续使用原有验收合同。
     if (!references.length && !binding) return original
     const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
     let reason: EvidenceReason = 'references'
     try {
       const managed = binding ? parseManagedEvidence(binding) : undefined
       // 1. 多个 run、相对路径、遍历和不完整配对均拒绝，绝不从多个结果中挑成功。
-      const paths = references.filter(value=>value.startsWith('/'))
+      const paths = references
       const parsed = paths.map(value => {
         const relative = value.slice(this.root.length+1)
         const parts = relative.split('/')
         requireThat(value.startsWith(this.root+'/') && parts.length === 2
           && /^[0-9]{20}$/.test(parts[0]!)
-          && (managedEvidenceFiles.includes(parts[1]!) || supplementalEvidenceFiles.includes(parts[1]!)),
-        'evidence', '证据路径不属于受管固定产物或允许的补充材料。')
+          && managedEvidenceFiles.includes(parts[1]!),
+        'evidence', '证据路径不属于受管固定产物。')
         return parts
       })
       const runs = new Set(parsed.map(parts=>parts[0]))
@@ -96,14 +98,22 @@ export class RepairEvidence {
       requireThat(Array.isArray(actual) && actual.length === total && actual.every(value=>typeof value === 'string' && /^[^/]+\/[^/]+\/[^/]+$/.test(value)) && new Set(actual).size === total, 'evidence', '实际执行测试与统计不一致。')
       const requested = record(evidence.request).only_testing
       requireThat(Array.isArray(requested) && requested.length > 0 && requested.every(selector=>typeof selector === 'string' && actual.some(test=>test === selector || test.startsWith(selector+'/'))) && actual.every(test=>requested.some(selector=>test === selector || test.startsWith(selector+'/'))), 'evidence', '测试选择与实际执行不一致。')
-      const tests: UnitTestCounts = {status:'passed',passed,total,failed:0,skipped:0,notRun:0}
+      // 3. 明细只证明分类，不能替代整次执行、选择范围或汇总检查。
+      reason = 'unreadable'
+      const detailsRaw = await this.read(run,'tests.json')
+      reason = 'classification'
+      const units = managedUnitTestCount(JSON.parse(detailsRaw), new Set(actual))
+      requireEvidence(units > 0, 'no_unit_tests')
+      const tests: UnitTestCounts = {status:'passed',passed:units,total:units,failed:0,skipped:0,notRun:0}
       reason = 'counts'
       if ('reportVersion' in original && original.reportVersion === 3) {
         const claimed = original.validation.unitTests
-        requireThat(!isNotApplicable(claimed) && Object.keys(tests).every(key=>claimed[key as keyof UnitTestCounts] === tests[key as keyof UnitTestCounts]), 'evidence', '回执与实际测试统计不一致。')
+        requireThat(!isNotApplicable(claimed) && Object.keys(tests).every(key=>claimed[key as keyof UnitTestCounts] === tests[key as keyof UnitTestCounts]), 'evidence', '回执与实际单元测试统计不一致。')
       }
-      // 3. 内容摘要并入临时回执，既有完成预览/逐步重读自然检测证据变化，不持久改写原报告。
-      return {...original,acceptanceEvidence:{state:'verified',counts:tests,run,source,fingerprint:fingerprint([original.sourceIdentity,managed,raw,summaryRaw]),note:'受管历史测试证据；仅对应回执绑定的测试源码（可为交付前身份），不表示合并后的 HEAD 已重新测试。'}}
+      // 4. 将分类明细计入指纹，完成预览及逐步重读会检测到证据变化，不持久改写原报告。
+      const ui = total - units
+      const breakdown = ui > 0 ? `整次测试 ${passed}/${total} 通过：单元测试 ${units}/${units}，UI 测试 ${ui}/${ui}（不计入单元测试验收）。` : ''
+      return {...original,acceptanceEvidence:{state:'verified',counts:tests,run,source,fingerprint:fingerprint([original.sourceIdentity,managed,raw,summaryRaw,detailsRaw]),note:breakdown + '受管历史测试证据；仅对应回执绑定的测试源码（可为交付前身份），不表示合并后的 HEAD 已重新测试。'}}
     } catch (error) {
       const code = error instanceof AppError ? error.code.replace(/^evidence_/, '') : ''
       if (Object.hasOwn(evidenceReasons,code)) reason = code as EvidenceReason

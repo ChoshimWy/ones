@@ -13,7 +13,7 @@ export type PreviousRepairReport = {
   delivery: { state: 'uncommitted' | 'committed' | 'merged' | 'released'; note: string }
   sourceIdentity: string
 }
-/// 单元测试计数直接来自 runner；未运行与跳过分开，不能由文字或证据条数推断。
+/// 单元测试计数来自真实 runner 的单元测试子集，不含 UI 测试；未运行和跳过分别计数。
 export type UnitTestCounts = { status: 'passed' | 'failed' | 'not_run'; passed: number; failed: number; skipped: number; notRun: number; total: number }
 /// 不适用必须说明范围原因并提供实际替代检查，不能把未运行测试自动当作不适用。
 export type NotApplicableTests = { applicability: 'not_applicable'; reason: string; checks: { name: string; status: 'passed' | 'failed' | 'not_run'; evidence: string[] }[] }

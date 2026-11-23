@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { RepairEvidence } from '../src/repair-evidence.ts'
 import { parseRepairReport, repairCompletionBlocker, repairValidationSummary, type PreviousRepairReport } from '../src/domain/repair-report.ts'
 
-import { evidenceFixture } from './fixtures/repair-evidence.ts'
+import { evidenceFixture, managedTestDetails } from './fixtures/repair-evidence.ts'
 test('acceptance evidence: legacy structured artifacts project 3/3 without rewriting original or sequence',async()=>{
   const f=await evidenceFixture()
   try{
@@ -23,10 +23,10 @@ test('acceptance evidence: legacy structured artifacts project 3/3 without rewri
     assert.notEqual((await f.projector.project(f.report))!.acceptanceEvidence!.fingerprint,first)
   }finally{await f.close()}
 })
-test('acceptance evidence: both managed JSON files accept up to 20 MiB inclusive',async()=>{
+test('acceptance evidence: all three managed JSON files accept up to 20 MiB inclusive',async()=>{
   const f=await evidenceFixture()
   try{
-    for(const [name,value] of [['evidence.json',f.evidence],['test-summary.json',f.summary]] as const){
+    for(const [name,value] of [['evidence.json',f.evidence],['test-summary.json',f.summary],['tests.json',managedTestDetails(f.evidence.actual_tests)]] as const){
       const path=join(f.directory,name)
       const raw=JSON.stringify(value)
       const exact=raw+' '.repeat(20*1024*1024-Buffer.byteLength(raw))
@@ -50,9 +50,12 @@ test('acceptance evidence: unsafe ambiguous failed zero build-only and wrong-sou
     await pending({...f.report,sourceIdentity:f.report.sourceIdentity+'; Apple source '+'b'.repeat(64)})
     for(const extra of [f.report.validation.evidence[0]!,join(f.apple,'00000000000000000002','evidence.json'),join(f.apple,'..','evidence.json'),'/foreign/data/apple/00000000000000000001/evidence.json'])await pending({...f.report,validation:{...f.report.validation,evidence:[...f.report.validation.evidence,extra]}})
     await pending({...f.report,validation:{...f.report.validation,evidence:[f.report.validation.evidence[0]!]}})
-    const path=join(f.directory,'test-summary.json'),contents=await readFile(path)
-    await writeFile(join(f.root,'outside.json'),contents,{mode:0o600});await rm(path);await symlink(join(f.root,'outside.json'),path)
-    await pending();await rm(path);await f.save()
+    const path=join(f.directory,'test-summary.json')
+    for(const unsafePath of [path,join(f.directory,'tests.json')]){
+      const outside=join(f.root,'outside.json')
+      await writeFile(outside,await readFile(unsafePath),{mode:0o600});await rm(unsafePath);await symlink(outside,unsafePath)
+      await pending();await rm(unsafePath);await f.save()
+    }
     for(const patch of [{passed:false},{synthetic:true},{inputs_stable:false},{cleanup_known:false},{request:{action:'build'}},{actual_tests:['Tests/Unit/test1','Tests/Unit/test1','Tests/Unit/test3']},{after:{source:'b'.repeat(64)}}]){
       await writeFile(join(f.directory,'evidence.json'),JSON.stringify({...f.evidence,...patch}),{mode:0o600});await pending()
     }
