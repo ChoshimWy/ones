@@ -14,8 +14,9 @@ export class RepairEvidence {
   /// root 来源于受管安装或测试依赖注入；不接受外部 Bug/Agent 提供的根路径。
   constructor(private root = managedAppleEvidenceRoot) {}
   /// 固定文件无链接、同 UID、不可被其它用户写、有限大小；读取前后核对目录与文件身份。
-  private async read(run: string, name: string): Promise<string> {
+  private async read(run: string, name: 'evidence.json' | 'test-summary.json'): Promise<string> {
     const directory = join(this.root,run), path = join(directory,name)
+    const maxBytes = 20 * 1024 * 1024
     const parents = [this.root,directory]
     const prior = await Promise.all(parents.map(async parent => {
       const st = await lstat(parent)
@@ -25,9 +26,9 @@ export class RepairEvidence {
     const handle = await open(path,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const st = await handle.stat()
-      requireThat(st.isFile() && st.nlink === 1 && st.uid === process.getuid?.() && (st.mode & 0o022) === 0 && st.size > 0 && st.size <= 2 * 1024 * 1024, 'evidence', '证据文件类型、权限或大小无效。')
+      requireThat(st.isFile() && st.nlink === 1 && st.uid === process.getuid?.() && (st.mode & 0o022) === 0 && st.size > 0 && st.size <= maxBytes, 'evidence', '证据文件类型、权限或大小无效。')
       // 固定上限读取，文件增长也不能造成无界内存读取。
-      const buffer = Buffer.alloc(2 * 1024 * 1024 + 1)
+      const buffer = Buffer.alloc(st.size + 1)
       let length = 0
       while (length < buffer.length) {
         const chunk = await handle.read(buffer,length,buffer.length-length,length)

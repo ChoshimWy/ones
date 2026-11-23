@@ -23,6 +23,21 @@ test('acceptance evidence: legacy structured artifacts project 3/3 without rewri
     assert.notEqual((await f.projector.project(f.report))!.acceptanceEvidence!.fingerprint,first)
   }finally{await f.close()}
 })
+test('acceptance evidence: both managed JSON files accept up to 20 MiB inclusive',async()=>{
+  const f=await evidenceFixture()
+  try{
+    for(const [name,value] of [['evidence.json',f.evidence],['test-summary.json',f.summary]] as const){
+      const path=join(f.directory,name)
+      const raw=JSON.stringify(value)
+      const exact=raw+' '.repeat(20*1024*1024-Buffer.byteLength(raw))
+      await writeFile(path,exact)
+      assert.equal((await f.projector.project(f.report))?.acceptanceEvidence?.state,'verified',name)
+      await writeFile(path,exact+' ')
+      assert.equal((await f.projector.project(f.report))?.acceptanceEvidence?.state,'pending',name)
+      await f.save()
+    }
+  }finally{await f.close()}
+})
 test('acceptance evidence: unsafe ambiguous failed zero build-only and wrong-source evidence fail closed',async()=>{
   const f=await evidenceFixture()
   const pending=async(report=f.report)=>{
