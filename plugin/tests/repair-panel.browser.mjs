@@ -5,6 +5,7 @@ export async function exerciseRepairPanel({evaluate,wait,screenshot}) {
   await evaluate(`document.querySelector('button.bug-item').click()`)
   await wait(`[...document.querySelectorAll('button')].some(x=>x.textContent==='执行修复'&&!x.disabled)`)
   await click('执行修复')
+  await wait(`!!document.getElementById('修复 Agent')&&!document.getElementById('修复 Agent').disabled`)
   await wait(`!!document.getElementById('开始修复 · 分类说明 *（必填）')`)
   await click('开始修复并更新状态')
   await wait(`document.body.innerText.includes('请填写根因。')`)

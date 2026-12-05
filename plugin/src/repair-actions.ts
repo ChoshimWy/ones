@@ -19,6 +19,10 @@ export class RepairActions {
     const preparation = await this.repair.prepare(detailId)
     return {...preparation,status:preparation.existing ? null : await this.statuses.businessOptions(detailId,'修复中')}
   }
+  /// 只读透传该目标所在主机当前可启动的 Agent 清单。
+  agents(input: Parameters<RepairWorkflow['agents']>[0]) {
+    return this.repair.agents(input)
+  }
   /// 先预检项目 CLI，再验证整条状态路径；此阶段不写 ONES。
   async preview(input: {preparationId:string;projectId:string;agent:string;fields:Record<string,Record<string,string>>}) {
     const context = await this.repair.preflight(input)

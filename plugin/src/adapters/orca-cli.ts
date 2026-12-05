@@ -5,6 +5,17 @@ import { AppError, record, requireThat, text, type Option } from '../domain/mode
 
 export type SessionObservation = { state: 'running' | 'stopped' | 'unknown'; reason: string }
 export type LocalTarget = { projectId: string; name: string; path: string; selector: string }
+export type AgentChoice = { id: string; name: string; preferred: boolean }
+export type InstalledAgents = { agents: AgentChoice[]; note?: string }
+// Only ids whose launch and receipt behaviour was verified before `agent installed`
+// existed; a newer host replaces this whole list with the host's own inventory.
+export const LEGACY_AGENTS: AgentChoice[] = [{ id: 'codex', name: 'Codex', preferred: true }, { id: 'claude', name: 'Claude Code', preferred: false }]
+// An agent id becomes one argv element, so it never carries shell or flag syntax.
+const agentFlag = (value: unknown) => {
+  const agentId = text(value, 100)
+  requireThat(/^[A-Za-z0-9_-]+$/.test(agentId), 'partial', 'Orca 返回的 Agent 标识格式无效。')
+  return agentId
+}
 export type CliRunner = (args: string[], cwd?: string) => Promise<Record<string, unknown>>
 // Pinned to the executable verified on this installation; never search PATH or invoke a shell.
 export const ORCA_CLI = process.platform === 'win32'
@@ -48,6 +59,31 @@ export class OrcaCli {
       return { id: text(p.id, 1000), name: text(p.displayName, 500) }
     })
   }
+  /// Agent 候选只取本机 Orca 实际可启动的清单；不猜测清单内容。
+  async installedAgents(target: LocalTarget): Promise<InstalledAgents> {
+    let result: Record<string, unknown>
+    try {
+      result = await this.run(['agent', 'installed', '--worktree', target.selector], target.path)
+    } catch (error) {
+      // A host predating `agent installed` keeps the pair already verified on this
+      // installation. A malformed answer is not "older host" and must not be replaced
+      // by a guessed inventory, so only a missing/unusable CLI falls back.
+      const code = error instanceof AppError ? error.code : 'cli'
+      if (code !== 'cli' && code !== 'cli-unavailable') throw error
+      return { agents: LEGACY_AGENTS, note: '未能读取本机 Orca 的 Agent 清单，已回退到先前已验证的 Codex / Claude Code。' }
+    }
+    requireThat(Array.isArray(result.agents) && result.truncated !== true, 'partial', 'Orca 的 Agent 清单不完整。')
+    const seen = new Set<string>()
+    const agents = (result.agents as unknown[]).map(value => {
+      const row = record(value), agentId = agentFlag(row.id)
+      requireThat(!seen.has(agentId), 'partial', 'Orca 的 Agent 清单存在重复标识。')
+      seen.add(agentId)
+      return { id: agentId, name: text(row.name, 200), preferred: row.default === true }
+    })
+    requireThat(agents.filter(a => a.preferred).length <= 1, 'partial', 'Orca 报告了多个默认 Agent。')
+    // An explicit empty inventory is authoritative: nothing is launchable here.
+    return { agents, ...(agents.length ? {} : { note: '本机 Orca 报告没有可启动的 Agent；请先在 Orca 中安装并在设置里启用。' }) }
+  }
   async projectForWorkspace(workspaceId: string): Promise<Option | null> {
     // Host workspace.list supplies an identity selector or an exact legacy/folder id.
     const selector = workspaceId.startsWith('identity:') ? workspaceId : `id:${workspaceId}`
@@ -86,19 +122,48 @@ export class OrcaCli {
     return { projectId: project.id, name: project.name, path, selector: `id:${text(workspaces[0]!.id, 6000)}` }
   }
   launch(target: LocalTarget, agent: string, prompt: string): Promise<Record<string, unknown>> {
-    requireThat(agent === 'codex' || agent === 'claude', 'input', '请选择支持的聊天 Agent。')
-    return this.run(['agent', 'launch', '--agent', agent, '--worktree', target.selector, '--surface', 'chat', '--prompt', prompt, '--focus'], target.path)
+    // The agent id is validated, never guessed; omitting --surface makes Orca apply
+    // this user's own Chat | CLI choice, and the receipt reports the real surface.
+    requireThat(/^[A-Za-z0-9_-]{1,100}$/.test(agent), 'input', '请选择本机 Orca 可启动的 Agent。')
+    return this.run(['agent', 'launch', '--agent', agent, '--worktree', target.selector, '--prompt', prompt, '--focus'], target.path)
   }
 }
-export type LaunchReceipt = { state: 'sent' | 'unknown' | 'terminal'; sessionId?: string; handle?: string }
+export type LaunchReceipt = { state: 'sent' | 'unknown' | 'terminal'; sessionId?: string; handle?: string; surface?: 'chat' | 'terminal'; launchReason?: string }
 export function launchReceipt(result: Record<string, unknown>): LaunchReceipt {
   // agent launch returns AgentLaunchResult directly (worktree create nests it in launch).
   const launch = result.launch ? record(result.launch) : result
   const outcome = record(launch.outcome)
   const handle = typeof outcome.handle === 'string' ? outcome.handle : undefined
-  if (outcome.kind === 'terminal') return { state: 'terminal', ...(handle ? { handle } : {}) }
+  // The host always reports why it chose this surface; keep the machine enum only.
+  const mode = record(launch.receipt ?? {})
+  const launchReason = typeof mode.reason === 'string' && /^[a-z_]{1,64}$/.test(mode.reason) ? mode.reason : undefined
+  const reason = launchReason ? { launchReason } : {}
+  if (outcome.kind === 'terminal') return { state: 'terminal', surface: 'terminal', ...(handle ? { handle } : {}), ...reason }
   requireThat(outcome.kind === 'structured', 'cli', '未取得聊天创建回执。')
   const sessionId = text(outcome.sessionId, 1000)
   const prompt = launch.prompt ? record(launch.prompt) : {}
-  return { state: prompt.outcome === 'journaled' && typeof prompt.messageId === 'string' && !launch.warning ? 'sent' : 'unknown', sessionId, ...(handle ? { handle } : {}) }
+  return { state: prompt.outcome === 'journaled' && typeof prompt.messageId === 'string' && !launch.warning ? 'sent' : 'unknown',
+    surface: 'chat', sessionId, ...(handle ? { handle } : {}), ...reason }
+}
+/// 宿主返回的降级原因枚举转成人话；未知枚举按“未能确定”说明，不猜测。
+export function surfaceNote(receipt: LaunchReceipt): string {
+  if (receipt.surface === 'terminal') {
+    const why: Record<string, string> = {
+      user_default: '已按你在 Orca 的 Chat | CLI 设置以终端启动。',
+      requested: '本次按终端启动。',
+      agent_without_structured_session: '该 Agent 在本机没有聊天界面，已按终端启动。',
+      remote_execution_host: '目标项目运行在远端主机，聊天界面不可用，已按终端启动。',
+      structured_sessions_unavailable: '本宿主未启用聊天会话，已按终端启动。',
+      structured_support_unknown: '宿主无法确认该 Agent 是否支持聊天，已按终端启动。',
+      structured_unsupported_on_host: '执行主机不支持该 Agent 的聊天界面，已按终端启动。',
+      wsl_execution_runtime: 'WSL 执行环境的聊天界面不可用，已按终端启动。',
+      codex_on_windows: 'Windows 上 Codex 未使用聊天界面，已按终端启动。',
+      chat_unavailable_on_windows: 'Windows 上聊天界面不可用，已按终端启动。',
+      chat_runtime_not_installed: '该 Agent 的聊天运行组件未安装，已按终端启动。',
+      reused_terminal: '复用了已有终端，已按终端启动。',
+      tui_launch_command: '该 Agent 使用了自定义启动命令，已按终端启动。'
+    }
+    return (receipt.launchReason ? why[receipt.launchReason] : undefined) ?? 'Orca 以终端而非聊天启动了该 Agent。'
+  }
+  return ''
 }

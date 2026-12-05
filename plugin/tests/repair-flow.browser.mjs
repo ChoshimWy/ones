@@ -253,6 +253,7 @@ try{
     await page.getByRole('button',{name:'收起状态表单',exact:true}).click()
     await toolbar.getByRole('button',{name:'执行修复',exact:true}).click()
     await page.getByRole('heading',{name:'开始修复并更新状态',exact:true}).waitFor()
+    await page.getByLabel('修复 Agent',{exact:true}).waitFor()
     await page.getByRole('button',{name:'取消',exact:true}).click()
     await toolbar.getByRole('button',{name:'返回我的 Bug',exact:true}).click()
     await page.locator('button.bug-item').first().waitFor()

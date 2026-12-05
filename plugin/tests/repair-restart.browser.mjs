@@ -23,6 +23,7 @@ try {
     if(name==='repair.read')return {ok:true,value:record}
     if(name==='repair.result')return {ok:true,value:null}
     if(name==='repair.inspectRestart')return {ok:true,value:{id:'fixture-inspection',record,observation:{state,reason:state==='unknown'?'宿主未自动核实停止状态。':state==='running'?'已发现运行中的原 Agent。':'已确认原 Agent 停止。'},history:[{record:{...record,sessionId:'old-fixture-session'}}]}}
+    if(name==='repair.agents')return {ok:true,value:{agents:[{id:'codex',name:'Codex',preferred:true},{id:'claude',name:'Claude Code',preferred:false}]}}
     if(name==='repair.restart'){
       assert.equal(input.confirmed,true)
       assert.equal(input.stoppedConfirmed,true)

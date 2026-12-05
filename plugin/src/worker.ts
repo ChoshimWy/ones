@@ -54,6 +54,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('repair.history', input => answer(() => repair.history(input.detailId)))
   orca.panels.handle('repair.read', input => answer(() => repair.read(input.detailId)))
   orca.panels.handle('repair.prepare', input => answer(() => repairActions.prepare(input.detailId)))
+  orca.panels.handle('repair.agents', input => answer(() => repairActions.agents(input)))
   orca.panels.handle('repair.start', input => answer(() => repairActions.start(input.previewId,input.confirmed)))
   orca.panels.handle('status', () => answer(() => service.status()))
   orca.panels.handle('auth.login', (input, context) => answer(() => service.login(input, context.signal)))

@@ -26,6 +26,7 @@ declare module 'orca' {
     'repair.history': { input: { detailId: string }; output: Answer<Awaited<ReturnType<import('./repair.ts').RepairWorkflow['history']>>> }
     'repair.read': { input: { detailId: string }; output: Answer<RepairRecord | null> }
     'repair.prepare': { input: { detailId: string }; output: Answer<Awaited<ReturnType<RepairActions['prepare']>>> }
+    'repair.agents': { input: Parameters<RepairActions['agents']>[0]; output: Answer<Awaited<ReturnType<RepairActions['agents']>>> }
     'repair.start': { input: { previewId: string; confirmed: boolean }; output: Answer<RepairRecord> }
     'repair.previewStart': { input: Parameters<RepairActions['preview']>[0]; output: Answer<Awaited<ReturnType<RepairActions['preview']>>> }
     'repair.result': { input: { detailId: string }; output: Answer<RepairListItem | null> }

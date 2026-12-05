@@ -652,3 +652,12 @@ ORCA_PLUGIN_TEST_ROOT="$PWD/plugin" node --import /Applications/Orca.app/Content
 - [360px 导航与失败重试](</Users/choshim/Library/Application Support/orca/chat-scratch/f75d5a8c0e6e2ffd214105799ec56ea4/continuous-lists/bugs/bugs-continuous-retry.png>)
 - [实施连续列表（深色预览）](</Users/choshim/Library/Application Support/orca/chat-scratch/f75d5a8c0e6e2ffd214105799ec56ea4/continuous-lists/implementation/implementation-continuous-dark.png>)
 - 行为证据：`bugs/bug-pagination-evidence.json`、`implementation/implementation-pagination-evidence.json`；以上均使用虚构数据。
+
+## 修复 Agent 动态清单与跟随界面选择（2026-12-05）
+
+- 范围：`feat/repair-agent-selection` 隔离 Worktree，基线 `main@f4243b7f69fcdcf9e365b705fc494c0ca0d0f150`。仅改插件源码/测试/文档：新增 `agent installed` 清单读取与 fail-closed 校验、移除 codex/claude 硬编码白名单、`agent launch` 不传 `--surface`（跟随用户 Chat | CLI 设置）、回执新增 `surface`/`launchReason`/`surfaceNote`（终端降级原因固化为一句人话）、面板两处 Agent 下拉改为异步读取本机清单（默认选中宿主 `default` 项）、新增 `repair.agents` 协议通道。未动 `sessionStatus`（按用户决定本轮不改）。
+- TypeScript 类型检查通过；定向测试 `repair.test.ts` + `repair-actions.test.ts` 51/51 通过（安装版 Orca 1.4.290 loader）。新增覆盖：清单解析（`default` 标记、重复/多默认/非法 id/截断拒绝）、空清单为权威、旧版宿主回退 LEGACY_AGENTS 并提示、`partial` 异常传播不猜测、清单外 Agent 双重阻断（预检+启动前）、终端回执保留 `agent_without_structured_session` 与 `surfaceNote` 文案、argv 断言无 `--surface` 且接受带下划线/数字的自定义 id。
+- 真实 CLI 只读冒烟：本机 Orca 1.4.290 `agent installed --json` 返回 8 个 Agent（`id`/`name`/`default` 字段与适配器解析一致；本机全部 `default:false`，面板回退选中首项）。未启动真实 Agent、未写 ONES。
+- 浏览器定向旅程 2/2（headless Chrome for Testing + 生产 HTML/虚构 Worker，pageErrors 均为空）：`repair-flow.browser.mjs` ONES_JOURNEY=repair 单次确认启动、必填字段、防重复启动；`repair-restart.browser.mjs` unknown 人工确认、重新执行 Agent 下拉、运行阻断、unknown 结果不重发。`html-worker` fixture 与 restart 旅程桩补齐 `repair.agents`；表单「开始修复」按钮初始禁用，清单就绪后启用，消除清单异步加载竞态。
+- 视觉：实际打开 [360px 开始修复确认](</Users/choshim/Library/Application Support/orca/chat-scratch/repair-agent-selection/repair-business-confirm.png>) 与 [460px 深色重新执行确认](</Users/choshim/Library/Application Support/orca/chat-scratch/repair-agent-selection/restart-confirm-dark-460.png>)：两处「修复 Agent」/「重新执行的 Agent」下拉按清单渲染并默认选中 Codex，字段、提示与按钮完整，无遮挡或横向溢出。来源为生产 HTML + 虚构 Worker 的隔离 Chrome 预览，不是正式插件或真实 ONES；chat-scratch 临时目录可能清理。
+- 边界与残余风险：`agent installed` 晚于 manifest 声明的最低宿主 1.4.254，旧宿主走 LEGACY_AGENTS 回退（已覆盖测试，但仅在 1.4.290 实测）；`agent launch` 省略 `--surface` 的宿主行为与 `receipt.reason` 枚举按官方 CLI 行为核实，未在本机做真实终端降级启动对照；`claude-agent-teams`/`reasonix` 是否可开聊天仅静态 grep app.asar 佐证（其不在 NATIVE_CHAT_AGENTS），未实测。真实 ONES 项目启动修复、真实媒体消费 NOT_RUN 保持不变。未提交、合并或推送。

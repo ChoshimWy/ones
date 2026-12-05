@@ -157,6 +157,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return{id:'start-preview',projectName:'本地虚构项目',status:{id:'business-start',task,goal:'修复中',route:startRoute(),fields,comment:null,expiresAt:Date.now()+300000}}
     },
     'repair.prepare': () => ({ id: 'repair-plan', status:{snapshot:{task},route:startRoute(),operation:null,writeEnabled:true}, mapping: repairManual ? { kind: 'manual', reason: 'missing', candidates: [{ id: 'local-fixture', name: '本地虚构项目' }] } : { kind: 'mapped', via: 'automatic', project: { id: 'local-fixture', name: '本地虚构项目' } }, existing: repairRecord }),
+    'repair.agents': () => ({ agents: [{ id: 'codex', name: 'Codex', preferred: true }, { id: 'claude', name: 'Claude Code', preferred: false }] }),
     'repair.start': input => {
       if (input.previewId !== 'start-preview' || input.confirmed !== true) throw Error('Invalid fixture repair')
       task.status = {id:'repairing',name:'修复中'}

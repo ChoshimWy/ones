@@ -5,13 +5,15 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, writeFile, rename, rm, lstat, mkdtemp } from 'node:fs/promises'
 import { privateDataRoot, ensurePrivateDirectory, assertPrivatePath, syncDirectory } from './private-files.ts'
 import { join } from 'node:path'
-import { OrcaCli, launchReceipt, type LaunchReceipt } from './adapters/orca-cli.ts'
+import { OrcaCli, launchReceipt, surfaceNote, type LaunchReceipt, type LocalTarget } from './adapters/orca-cli.ts'
+/// 面板与 Worker 共用的 Agent 候选结构；面板不得直接引入 CLI 适配器。
+export type { AgentChoice } from './adapters/orca-cli.ts'
 import { mediaIds, repairPrompt, repairInstructions } from './domain/repair-content.ts'
 import { resolveProjectMapping, projectMappingKey, type MappingResult, type ProjectMapping } from './domain/project-mapping.ts'
 import { AppError, requireThat, record, type Option, type Task } from './domain/model.ts'
 import type { Store, Workbench } from './service.ts'
 
-export type RepairRecord = LaunchReceipt & { attemptId?: string; phase?: 'preparing' | 'launching' | 'settled' | 'failed'; restart?: { previousAttempt: string; basis: string; confirmedAt: number }; projectName: string; projectId: string; createdAt: number; directory?: string }
+export type RepairRecord = LaunchReceipt & { surfaceNote?: string; attemptId?: string; phase?: 'preparing' | 'launching' | 'settled' | 'failed'; restart?: { previousAttempt: string; basis: string; confirmedAt: number }; projectName: string; projectId: string; createdAt: number; directory?: string }
 export type RepairListItem = { task: Task; record: RepairRecord; report?: RepairReport; reportError?: string }
 export type RepairPreparation = { id: string; mapping: MappingResult; existing: RepairRecord | null }
 type RestartPlan = { parent: RepairRecord; fingerprint: string; observation: Awaited<ReturnType<OrcaCli['sessionStatus']>> }
@@ -202,9 +204,25 @@ export class RepairWorkflow {
     requireThat(fresh.scope === context.scope && fresh.task.id === context.task.id, 'identity', '读取回执期间身份已变化。')
     return item ?? null
   }
+  /// 只读返回该本地项目所在主机实际可启动的 Agent，供面板填充选择项。
+  async agents(input: { preparationId: string; projectId: string }) {
+    const plan = this.plans.get(input.preparationId)
+    requireThat(plan && plan.expires > Date.now(), 'stale', '修复准备已过期，请重新打开。')
+    const project = plan.projects.find(p => p.id === input.projectId)
+    requireThat(project && (plan.mapping.kind !== 'mapped' || plan.mapping.project.id === project.id), 'scope', '所选项目不属于当前映射。')
+    const fresh = (await this.cli.projects()).find(p => p.id === project.id)
+    requireThat(fresh, 'stale', '目标项目已移除，请重新映射。')
+    const inventory = await this.cli.installedAgents(await this.cli.target(fresh))
+    return { agents: inventory.agents, ...(inventory.note ? { note: inventory.note } : {}) }
+  }
+  /// Agent 必须仍在该执行目录所在主机的可启动清单内，不按名称猜测。
+  private async assertAgent(target: LocalTarget, agent: string) {
+    const inventory = await this.cli.installedAgents(target)
+    requireThat(inventory.agents.some(a => a.id === agent), 'input',
+      '所选 Agent 不在本机 Orca 当前可启动的清单中，请重新选择项目或 Agent。')
+  }
   /// 开始修复的只读预检，冻结可执行 CLI 目标；实际启动仍重复检查。
   async preflight(input: { preparationId: string; projectId: string; agent: string }) {
-    requireThat(input.agent === 'codex' || input.agent === 'claude', 'input', '不支持的 Agent。')
     const plan = this.plans.get(input.preparationId)
     requireThat(plan && plan.expires > Date.now(), 'stale', '修复准备已过期。')
     const context = await this.service.repairContext(plan.detailId)
@@ -213,11 +231,12 @@ export class RepairWorkflow {
     const fresh = (await this.cli.projects()).find(p=>p.id===input.projectId)
     requireThat(fresh, 'stale', '目标项目已移除。')
     const target = await this.cli.target(fresh)
+    await this.assertAgent(target, input.agent)
     return {detailId:plan.detailId,task:context.task,scope:context.scope,target}
   }
   async start(input: { preparationId: string; projectId: string; agent: string; confirmed: boolean }, hook?: { target: Awaited<ReturnType<OrcaCli['target']>>; targetStatus: string; beforeCollect(): Promise<void> }, restartApproval?: { basis: string; beforeCollect?: () => Promise<void> }): Promise<RepairRecord> {
-    requireThat(input.confirmed === true, 'confirm', '请确认创建聊天并发送 Bug 内容。')
-    requireThat(input.agent === 'codex' || input.agent === 'claude', 'input', '不支持的 Agent。')
+    requireThat(input.confirmed === true, 'confirm', '请确认开始修复并发送 Bug 内容。')
+    requireThat(typeof input.agent === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(input.agent), 'input', '请选择本机 Orca 可启动的 Agent。')
     const plan = this.plans.get(input.preparationId)
     requireThat(plan && plan.expires > Date.now(), 'stale', '执行确认已过期，请重新打开。')
     const context = await this.service.repairContext(plan.detailId)
@@ -303,6 +322,7 @@ export class RepairWorkflow {
       requireThat(!hook || source.bug.task.status.id === hook.targetStatus, 'stale', 'Agent 启动前 Bug 已不处于已确认的修复中状态，未启动。')
       const currentTarget = await this.cli.target(fresh)
       requireThat(JSON.stringify(currentTarget) === JSON.stringify(target), 'stale', '项目执行目录已变化。')
+      await this.assertAgent(currentTarget, input.agent)
       await this.store.set(projectMappingKey(plan.scope, plan.source.id), { sourceProjectId: plan.source.id, targetProjectId: fresh.id })
       source.check()
       receipt.directory = directory
@@ -316,6 +336,9 @@ export class RepairWorkflow {
       attempted = true
       try { Object.assign(receipt, launchReceipt(await this.cli.launch(target, input.agent, prompt))) }
       catch { receipt.state = 'unknown' }
+      // 面板不引入 CLI 模块；宿主选择的界面与降级原因在这里固化为一句说明。
+      const note = surfaceNote(receipt)
+      if (note) receipt.surfaceNote = note
       receipt.phase = 'settled'
       await this.persist(journal, receipt)
       await assertCurrent()

@@ -65,9 +65,14 @@ test('repair CLI: only selects existing local main directory and passes prompt a
   assert.deepEqual(await cli.target(project), target)
   const prompt = '排查 $(never-execute); "引用"'
   await cli.launch(target, 'codex', prompt)
-  assert.deepEqual(calls.at(-1), ['agent', 'launch', '--agent', 'codex', '--worktree', target.selector, '--surface', 'chat', '--prompt', prompt, '--focus'])
+  // 不传 --surface：由宿主按用户的 Chat | CLI 设置选择界面，回执报告真实界面。
+  assert.deepEqual(calls.at(-1), ['agent', 'launch', '--agent', 'codex', '--worktree', target.selector, '--prompt', prompt, '--focus'])
   assert.ok(!calls.some(a => a.includes('create')))
-  assert.throws(() => cli.launch(target, 'bad-agent', prompt))
+  assert.ok(!calls.some(a => a.includes('--surface')))
+  await cli.launch(target, 'qwen-code_2', prompt)
+  assert.deepEqual(calls.at(-1)![3], 'qwen-code_2')
+  assert.throws(() => cli.launch(target, 'bad;agent', prompt))
+  assert.throws(() => cli.launch(target, '', prompt))
 })
 test('repair CLI: ambiguous setup and truncated workspace fail closed', async () => {
   await assert.rejects(new OrcaCli(async () => ({ setups: [] })).target(project))
@@ -79,6 +84,30 @@ test('repair CLI: recognizes actual chat and journaled prompt, never treats term
   assert.equal(launchReceipt({ ...success, prompt: { outcome: 'unconfirmed' } }).state, 'unknown')
   assert.equal(launchReceipt({ ...success, warning: 'partial' }).state, 'unknown')
   assert.equal(launchReceipt({ outcome: { kind: 'terminal', handle: 'terminal' } }).state, 'terminal')
+  assert.equal(launchReceipt({ outcome: { kind: 'structured', sessionId: 's' }, prompt: { outcome: 'journaled', messageId: 'm' }, receipt: { mode: 'structured', preferred: 'chat', reason: 'user_default' } }).launchReason, 'user_default')
+})
+test('repair CLI: agent inventory only from this host, fails closed on malformed data, old host falls back', async () => {
+  const agents = { agents: [{ id: 'codex', name: 'Codex', default: true }, { id: 'claude-agent-teams', name: 'Claude Agent Teams', default: false }, { id: 'qwen-code_2', name: 'Qwen Code 2', default: false }], truncated: false }
+  const custom = async (args: string[]) => args[0] === 'agent' && args[1] === 'installed' ? agents : (args[1] === 'setups' ? { setups: [{ projectId: 'local', hostId: 'local', setupState: 'ready', path: '/fixture/project', repoId: 'repo', kind: 'git' }] } : { truncated: false, worktrees: [{ id: 'repo::/fixture/project', projectId: 'local', repoId: 'repo', hostId: 'local', path: '/fixture/project', isMainWorktree: true }] })
+  const cli = new OrcaCli(async args => args[0] === 'project' && args[1] === 'list' ? { projects: [{ id: project.id, displayName: project.name }] } : custom(args))
+  const inventory = await cli.installedAgents(target)
+  assert.deepEqual(inventory.agents.map(a => ({ id: a.id, name: a.name, preferred: a.preferred })),
+    [{ id: 'codex', name: 'Codex', preferred: true }, { id: 'claude-agent-teams', name: 'Claude Agent Teams', preferred: false }, { id: 'qwen-code_2', name: 'Qwen Code 2', preferred: false }])
+  assert.equal(inventory.note, undefined)
+  // Old host without `agent installed`: keep the verified pair, mark the fallback.
+  const legacy = await new OrcaCli(async () => { throw new AppError('cli', 'Unknown command') }).installedAgents(target)
+  assert.deepEqual(legacy.agents.map(a => a.id), ['codex', 'claude'])
+  assert.ok(legacy.note?.includes('Codex'))
+  const missing = await new OrcaCli(async () => { throw new AppError('cli-unavailable', 'not found') }).installedAgents(target)
+  assert.deepEqual(missing.agents.map(a => a.id), ['codex', 'claude'])
+  await assert.rejects(new OrcaCli(async () => { throw new AppError('partial', 'bad') }).installedAgents(target))
+  await assert.rejects(new OrcaCli(async () => ({ agents: [{ id: 'codex', name: 'Codex' }, { id: 'codex', name: 'Codex 2' }], truncated: false })).installedAgents(target), /重复/)
+  await assert.rejects(new OrcaCli(async () => ({ agents: [{ id: 'codex', name: 'Codex', default: true }, { id: 'claude', name: 'Claude Code', default: true }], truncated: false })).installedAgents(target), /默认/)
+  await assert.rejects(new OrcaCli(async () => ({ agents: [{ id: 'bad;id' }], truncated: false })).installedAgents(target))
+  await assert.rejects(new OrcaCli(async () => ({ agents: [], truncated: true })).installedAgents(target), /不完整/)
+  const empty = await new OrcaCli(async () => ({ agents: [], truncated: false })).installedAgents(target)
+  assert.deepEqual(empty.agents, [])
+  assert.ok(empty.note?.includes('没有可启动的 Agent'))
 })
 async function fixture(evidence = new RepairEvidence(), videoMime = 'video/mp4') {
   const root = await mkdtemp(join(tmpdir(), 'ones-repair-test-'))
@@ -87,6 +116,7 @@ async function fixture(evidence = new RepairEvidence(), videoMime = 'video/mp4')
   let sent = '', protocolCollision = false, statusName = '待处理'
   let onCollect: (() => Promise<void>) | undefined
   let observation: 'running' | 'stopped' | 'unknown' = 'unknown'
+  let inventoryHits = 0
   const data = new Map<string, unknown>()
   const store = { get: async (key: string) => data.get(key) ?? null, set: async (key: string, value: unknown) => { data.set(key, value) }, delete: async (key: string) => { data.delete(key) } }
   const check = () => { if (changed) throw Error('identity changed') }
@@ -109,6 +139,10 @@ async function fixture(evidence = new RepairEvidence(), videoMime = 'video/mp4')
     async sessionStatus() { return { state: observation, reason: 'fixture status observation' } }
     async projects() { return [project] }
     async target() { return target }
+    async installedAgents() {
+      inventoryHits++
+      return { agents: [{ id: 'codex', name: 'Codex', preferred: true }, { id: 'claude', name: 'Claude Code', preferred: false }] }
+    }
     async launch(_target: typeof target, _agent: string, prompt: string) {
       const path = JSON.parse(prompt.split('开始前读取插件协议：')[1]!.split('。\n')[0]!)
       const instructions = await readFile(path,'utf8')
@@ -123,7 +157,7 @@ async function fixture(evidence = new RepairEvidence(), videoMime = 'video/mp4')
   const create = () => new RepairWorkflow(service, store, cli, root,evidence)
   const flow = create()
   const start = (id: string) => flow.start({ preparationId: id, projectId: project.id, agent: 'codex', confirmed: true })
-  return { root, flow, create, start, store, data, setStatus: (name: string) => { statusName = name }, setObservation: (value: typeof observation) => { observation = value }, setOnCollect: (hook: () => Promise<void>) => { onCollect = hook }, get launches() { return launches }, get collected() { return collected }, get sent() { return sent }, setProtocolCollision: () => { protocolCollision = true }, setChanged: () => { changed = true }, setBroken: (value: boolean) => { broken = value }, setResponse: (value: typeof response) => { response = value } }
+  return { root, flow, create, start, store, data, setStatus: (name: string) => { statusName = name }, setObservation: (value: typeof observation) => { observation = value }, setOnCollect: (hook: () => Promise<void>) => { onCollect = hook }, get launches() { return launches }, get collected() { return collected }, get sent() { return sent }, setProtocolCollision: () => { protocolCollision = true }, setChanged: () => { changed = true }, setBroken: (value: boolean) => { broken = value }, setResponse: (value: typeof response) => { response = value }, get agentsServed() { return inventoryHits } }
 }
 test('repair workflow: persists scoped mapping, readable private media and session; repeated/restarted requests never launch twice', async () => {
   const f = await fixture()
@@ -177,6 +211,29 @@ test('repair workflow: identity change or tampered project prevents launch', asy
     await assert.rejects(f.flow.start({ preparationId: plan.id, projectId: 'foreign', agent: 'codex', confirmed: true }))
     f.setChanged(); await assert.rejects(f.start(plan.id))
     assert.equal(f.launches, 0)
+  } finally { await rm(f.root, { recursive: true, force: true }) }
+})
+test('repair workflow: agent inventory is host-bound, foreign agents rejected, terminal launch keeps host reason', async () => {
+  const f = await fixture()
+  try {
+    const plan = await f.flow.prepare('detail')
+    const inventory = await f.flow.agents({ preparationId: plan.id, projectId: project.id })
+    assert.deepEqual(inventory.agents.map(a => a.id), ['codex', 'claude'])
+    assert.equal(inventory.note, undefined)
+    await assert.rejects(f.flow.agents({ preparationId: plan.id, projectId: 'foreign' }), /映射/)
+    // An id outside the host inventory never launches, even though it passes the id syntax.
+    await assert.rejects(f.flow.start({ preparationId: plan.id, projectId: project.id, agent: 'qwen-code_2', confirmed: true }), /清单/)
+    assert.equal(f.launches, 0)
+    assert.equal(f.agentsServed, 2)
+    // Host answered with a terminal launch instead of a chat: keep terminal state and the reason text.
+    f.setResponse({ outcome: { kind: 'terminal', handle: 'terminal-fixture' }, receipt: { mode: 'terminal', preferred: 'cli', reason: 'agent_without_structured_session' } })
+    const terminal = await f.start((await f.flow.prepare('detail')).id)
+    assert.equal(terminal.state, 'terminal')
+    assert.equal(terminal.surface, 'terminal')
+    assert.equal(terminal.surfaceNote, '该 Agent 在本机没有聊天界面，已按终端启动。')
+    assert.equal(terminal.launchReason, 'agent_without_structured_session')
+    assert.equal((await f.flow.read('detail'))?.surfaceNote, '该 Agent 在本机没有聊天界面，已按终端启动。')
+    assert.equal((await f.flow.read('detail'))?.state, 'terminal')
   } finally { await rm(f.root, { recursive: true, force: true }) }
 })
 

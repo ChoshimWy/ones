@@ -57,6 +57,7 @@ async function fixture(t:{after(fn:()=>Promise<void>):void},project: (report: Re
   class CLI extends OrcaCli{
     async projects(){return[{id:'local',name:'Project'}]}
     async target(){if(state.targetFails)throw Error('CLI unavailable');return{projectId:'local',name:'Project',path:'/fixture/project',selector:'id:fixture::/fixture/project'}}
+    async installedAgents(){if(state.targetFails)throw Error('CLI unavailable');return{agents:[{id:'codex',name:'Codex',preferred:true},{id:'claude',name:'Claude Code',preferred:false}]}}
     async launch(_target:unknown,_agent:string,prompt:string){state.launches++;state.prompt=prompt;assert.equal(state.status,'repairing');if(state.launchFails)throw Error('launch unknown');return{outcome:{kind:'structured',sessionId:'fixture-session'},prompt:{outcome:'journaled',messageId:'fixture-message'}}}
   }
   const repair=new RepairWorkflow(service,store,new CLI(),join(root,'repairs'))
@@ -104,6 +105,16 @@ test('repair business: CLI unavailable, missing later required field, unsupporte
     if(failure==='drift'){const p=await f.actions.preview(input);f.state.version++;await assert.rejects(f.actions.start(p.id,true))}
     assert.equal(f.state.writes.length,0);assert.equal(f.state.launches,0)
   }
+})
+test('repair business: agents passthrough reads host inventory and rejects agents outside it',async t=>{
+  const f=await fixture(t),preparation=await f.actions.prepare(f.detail.detailId)
+  const inventory=await f.actions.agents({preparationId:preparation.id,projectId:'local'})
+  assert.deepEqual(inventory.agents.map(a=>a.id),['codex','claude'])
+  assert.equal(inventory.note,undefined)
+  await assert.rejects(f.actions.agents({preparationId:preparation.id,projectId:'other'}),/映射/)
+  const input=await f.input()
+  await assert.rejects(f.actions.preview({...input,agent:'qwen-code_2'}),/清单/)
+  assert.equal(f.state.writes.length,0);assert.equal(f.state.launches,0)
 })
 test('repair business: unknown first step blocks launch and restart; reconcile then one remaining-path confirmation never resends first step',async t=>{
   const f=await fixture(t),p=await f.actions.preview(await f.input())
