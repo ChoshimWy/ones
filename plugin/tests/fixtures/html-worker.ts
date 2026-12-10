@@ -74,7 +74,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   let projectedReport: RepairReport | undefined
   let autoEnabled = false
   let autoRevoked = false
-  let autoChoices = { projectId: 'all', projectName: '', concurrency: 3, intervalSeconds: 60 }
+  let autoChoices = { projectId: 'all', projectName: '', concurrency: 3, intervalSeconds: 60, agentId: null as string | null }
+  let autoAgents = [
+    { id: 'codex', name: 'Codex', preferred: true },
+    { id: 'claude', name: 'Claude Code', preferred: false }
+  ]
   const autoStatus = () => ({
     mode: 'preview',
     config: autoRevoked ? null : {
@@ -131,12 +135,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   const handlers: Record<string, (input: Record<string, unknown>) => unknown> = {
     status: () => status,
     'auto.status': () => autoStatus(),
+    'auto.agents': () => ({ agents: autoAgents }),
     'auto.configure': input => {
       autoChoices = {
         projectId: String(input.projectId),
         projectName: String(input.projectName),
         concurrency: Number(input.concurrency),
-        intervalSeconds: Number(input.intervalSeconds)
+        intervalSeconds: Number(input.intervalSeconds),
+        agentId: typeof input.agentId === 'string' ? input.agentId : null
       }
       autoEnabled = input.enabled === true
       autoRevoked = false
@@ -146,6 +152,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     'auto.pause': () => { autoEnabled = false; return autoStatus() },
     'auto.resume': () => { autoEnabled = true; return autoStatus() },
     'fixture.auto-revoke': () => { autoRevoked = true; return {} },
+    'fixture.auto-agents-remove': () => {
+      autoAgents = [{ id: 'codex', name: 'Codex', preferred: true }]
+      return {}
+    },
     'fixture.content-spacing': () => {
       detail.content = bugContent('<div><p>操作步骤：</p><div><p>1. 打开实施列表。<br>2. 返回详情后再次进入。</p></div><p><br><br></p><p>&nbsp;</p><div><p>实际结果：</p><p><br></p><p>列表仍显示旧状态。</p></div><p><br><br><br></p><p>期望结果：</p><p>显示最新状态，保留原有顺序。</p></div><img data-uuid="image" alt="虚构复现截图"><div><p><br><br></p><p>截图后说明：检查状态文字。</p></div><video data-uuid="video" data-mime="video/webm" alt="虚构复现视频"></video><p><br></p><p>视频后说明：此页面仅使用虚构数据。</p>', '')
       return {}

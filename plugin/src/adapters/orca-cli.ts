@@ -85,16 +85,18 @@ export class OrcaCli {
     })
   }
   /// Agent 候选只取本机 Orca 实际可启动的清单；不猜测清单内容。
-  async installedAgents(target: LocalTarget): Promise<InstalledAgents> {
+  async installedAgents(target?: LocalTarget): Promise<InstalledAgents> {
     let result: Record<string, unknown>
     try {
-      result = await this.run(['agent', 'installed', '--worktree', target.selector], target.path)
+      result = target
+        ? await this.run(['agent', 'installed', '--worktree', target.selector], target.path)
+        : await this.run(['agent', 'installed'])
     } catch (error) {
       // A host predating `agent installed` keeps the pair already verified on this
       // installation. A malformed answer is not "older host" and must not be replaced
       // by a guessed inventory, so only a missing/unusable CLI falls back.
       const code = error instanceof AppError ? error.code : 'cli'
-      if (code !== 'cli' && code !== 'cli-unavailable') throw error
+      if (!target || (code !== 'cli' && code !== 'cli-unavailable')) throw error
       return { agents: LEGACY_AGENTS, note: '未能读取本机 Orca 的 Agent 清单，已回退到先前已验证的 Codex / Claude Code。' }
     }
     requireThat(Array.isArray(result.agents) && result.truncated !== true, 'partial', 'Orca 的 Agent 清单不完整。')

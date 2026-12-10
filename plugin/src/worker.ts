@@ -56,9 +56,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   autoRepair = new AutoRepair({
     listContext: (team, scope) => service.repairListContext(team, undefined, scope),
-    scopeContext: team => service.repairCacheContext(team),
+    scopeContext: (team, signal) => service.repairCacheContext(team, signal),
     launchState: (scope, taskId) => repair.previewLaunchState(scope, taskId),
     projects: () => cli.projects(),
+    installedAgents: () => cli.installedAgents(),
     sessions: () => cli.sessions(),
     store,
     onStatus: status => { void statusBar(status) }
@@ -89,8 +90,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('repair.start', input => answer(() => repairActions.start(input.previewId,input.confirmed)))
   orca.panels.handle('status', () => answer(() => service.status()))
   orca.panels.handle('auto.status', input => answer(() => autoRepair!.status(input.team)))
+  orca.panels.handle('auto.agents', () => answer(() => cli.installedAgents()))
   orca.panels.handle('auto.tick', input => answer(() => autoRepair!.tick(input.team)))
-  orca.panels.handle('auto.configure', input => answer(() => autoRepair!.configure(input)))
+  orca.panels.handle('auto.configure', (input, context) => answer(() => autoRepair!.configure(input, context.signal)))
   orca.panels.handle('auto.pause', input => answer(() => autoRepair!.pause(input.reason, input.team)))
   orca.panels.handle('auto.resume', input => answer(() => autoRepair!.resume(input.team)))
   orca.panels.handle('auth.login', (input, context) => answer(async () => {

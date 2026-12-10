@@ -232,6 +232,8 @@ export async function exerciseBugRows({ evaluate, wait, screenshot }) {
       (name) =>
         ![
           'status',
+          'auto.status',
+          'auto.agents',
           'bugs.list',
           'bugs.detail',
           'bugs.media',

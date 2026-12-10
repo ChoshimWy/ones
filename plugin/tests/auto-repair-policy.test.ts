@@ -27,6 +27,7 @@ const config = (overrides: Partial<Parameters<typeof configureInput>[0]> = {}) =
     projectName: '',
     concurrency: 3,
     intervalSeconds: 60,
+    agentId: null,
     enabled: true,
     ...overrides
   }, 1)
@@ -60,6 +61,18 @@ test('auto repair config: stored data is rejected instead of partially reused', 
   assert.deepEqual(readAutoRepairConfig({ ...valid, statuses: ['已关闭'] })?.statuses, [...AUTO_REPAIR_STATUSES])
   assert.equal(readAutoRepairConfig({ ...valid, projectName: '' }), null)
   assert.equal(readAutoRepairConfig(null), null)
+})
+
+test('auto repair config: follows Orca for prior settings and strictly validates a pinned Agent id', () => {
+  const { agentId, ...prior } = config({ projectId: 'p1', projectName: '项目一' })
+  assert.equal(agentId, null)
+  assert.deepEqual(readAutoRepairConfig(prior), { ...prior, agentId: null })
+  const pinned = config({ agentId: 'custom_agent-2' })
+  assert.deepEqual(readAutoRepairConfig(pinned), pinned)
+  for (const invalid of ['', 'bad id', '--agent=foo', 12]) {
+    assert.equal(readAutoRepairConfig({ ...prior, agentId: invalid }), null)
+    assert.throws(() => config({ agentId: invalid as string }), /Agent/)
+  }
 })
 
 test('auto repair scope: project and default status only', () => {

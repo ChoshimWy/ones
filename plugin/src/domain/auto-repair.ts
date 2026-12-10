@@ -19,6 +19,7 @@ export type AutoRepairConfig = {
   projectName: string
   concurrency: number
   intervalSeconds: number
+  agentId: string | null
   statuses: string[]
   mode: AutoRepairMode
   pausedReason: string
@@ -31,6 +32,7 @@ export type AutoRepairConfigureInput = {
   projectName: string
   concurrency: number
   intervalSeconds: number
+  agentId: string | null
   enabled: boolean
 }
 
@@ -79,6 +81,12 @@ const state = (value: unknown): AgentSessionState => {
 }
 export const agentState = state
 
+const defaultAgentId = (value: unknown): string | null => {
+  if (value === null) return null
+  requireThat(typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value), 'input', '请选择本机 Orca 可用的 Agent。')
+  return value
+}
+
 /// 配置属于持久数据；读取时校验失败返回 null，不沿用损坏配置。
 export function readAutoRepairConfig(value: unknown): AutoRepairConfig | null {
   try {
@@ -95,6 +103,8 @@ export function readAutoRepairConfig(value: unknown): AutoRepairConfig | null {
       projectName: raw.projectName === '' ? '' : text(raw.projectName, 500),
       concurrency: integer(raw.concurrency, 1, AUTO_REPAIR_CONCURRENCY_MAX),
       intervalSeconds: integer(raw.intervalSeconds, AUTO_REPAIR_INTERVAL_MIN, AUTO_REPAIR_INTERVAL_MAX),
+      // Existing v1 settings had no Agent preference: continue following Orca.
+      agentId: defaultAgentId(raw.agentId === undefined ? null : raw.agentId),
       statuses: [...AUTO_REPAIR_STATUSES],
       mode: 'preview',
       pausedReason: raw.pausedReason,
@@ -119,6 +129,7 @@ export function configureInput(input: AutoRepairConfigureInput, now: number): Au
     projectName,
     concurrency: integer(input.concurrency, 1, AUTO_REPAIR_CONCURRENCY_MAX),
     intervalSeconds: integer(input.intervalSeconds, AUTO_REPAIR_INTERVAL_MIN, AUTO_REPAIR_INTERVAL_MAX),
+    agentId: defaultAgentId(input.agentId),
     statuses: [...AUTO_REPAIR_STATUSES],
     mode: 'preview',
     pausedReason: '',

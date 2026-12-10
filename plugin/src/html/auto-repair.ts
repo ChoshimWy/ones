@@ -5,6 +5,7 @@ import {
   type AutoRepairConfig,
   type AutoRepairStatus
 } from '../domain/auto-repair.ts'
+import type { InstalledAgents } from '../adapters/orca-cli.ts'
 import type { Option } from '../domain/model.ts'
 import { button, el, message, notice, request, row, select, text } from './dom.ts'
 
@@ -16,14 +17,25 @@ export type AutoRepairContext = {
   projectName: string
 }
 
-type LocalChoice = { projectId: string; projectName: string; concurrency: number; intervalSeconds: number }
+type LocalChoice = Pick<AutoRepairConfig, 'projectId' | 'projectName' | 'concurrency' | 'intervalSeconds' | 'agentId'>
+const defaults = (context: AutoRepairContext): LocalChoice => ({
+  projectId: context.projectId,
+  projectName: context.projectName,
+  concurrency: 3,
+  intervalSeconds: 60,
+  agentId: null
+})
 
 /// Bug 页内的只读自动修复队列。本阶段只展示筛选结果，绝不启动 Agent 或写 ONES。
 export class AutoRepairView {
   readonly element = el('section', 'card stack auto-repair')
   private context: AutoRepairContext = { team: '', connected: false, projects: [], projectId: 'all', projectName: '' }
-  private local: LocalChoice = { projectId: 'all', projectName: '', concurrency: 3, intervalSeconds: 60 }
+  private local = defaults(this.context)
   private data?: AutoRepairStatus
+  private agentInventory?: InstalledAgents
+  private agentsLoading = false
+  private agentsFailed = false
+  private agentsCheckedAt = 0
   private status = '正在读取自动修复状态…'
   private failed = false
   private busy = false
@@ -38,7 +50,10 @@ export class AutoRepairView {
     this.render()
     this.timer = setInterval(() => {
       // 离开 Bug 页后暂停轮询；节点复用返回时自然恢复。
-      if (!this.busy && !this.disposed && this.element.isConnected) void this.load()
+      if (!this.disposed && this.element.isConnected) {
+        void this.load()
+        void this.loadAgents()
+      }
     }, 5000)
   }
 
@@ -50,29 +65,33 @@ export class AutoRepairView {
     this.timer = undefined
   }
 
-  /// 面板每次重建都复用同一节点；只有团队或项目范围实质变化时才重置默认值。
+  /// 复用面板节点，只在团队或连接身份变化时重置未保存的设置。
   setContext(context: AutoRepairContext): void {
     const previous = this.context
     this.context = context
     if (!this.initialized) {
       this.initialized = true
-      this.local.projectId = context.projectId
-      this.local.projectName = context.projectName
+      this.local = defaults(context)
       void this.load()
+      void this.loadAgents()
       return
     }
-    if (previous.team !== context.team) {
+    if (previous.team !== context.team || previous.connected !== context.connected) {
       this.controller.abort()
       this.controller = new AbortController()
       this.generation++
       this.busy = false
       this.dirty = false
-      this.local.projectId = context.projectId
-      this.local.projectName = context.projectName
+      this.local = defaults(context)
+      this.agentInventory = undefined
+      this.agentsLoading = false
+      this.agentsFailed = false
+      this.agentsCheckedAt = 0
       this.data = undefined
       this.failed = false
       this.status = '正在读取自动修复状态…'
       void this.load()
+      void this.loadAgents()
     }
     this.render()
   }
@@ -103,7 +122,32 @@ export class AutoRepairView {
     }
   }
 
+  // Agent 清单单独刷新；Orca 不可用不阻塞队列状态读取或 Bug 收集。
+  private async loadAgents(): Promise<void> {
+    if (!this.context.team || !this.context.connected || this.agentsLoading || Date.now() - this.agentsCheckedAt < 30_000) return
+    const signal = this.controller.signal
+    this.agentsLoading = true
+    try {
+      this.agentInventory = await request<InstalledAgents>('auto.agents', undefined, signal)
+      this.agentsFailed = false
+    } catch {
+      if (signal.aborted) return
+      this.agentInventory = undefined
+      this.agentsFailed = true
+    } finally {
+      if (!signal.aborted) {
+        this.agentsCheckedAt = Date.now()
+        this.agentsLoading = false
+        this.render()
+      }
+    }
+  }
+
   private accept(data: AutoRepairStatus): void {
+    if (!data.config && (this.data?.config || (data.reapprovalRequired && !this.data?.reapprovalRequired))) {
+      this.local = defaults(this.context)
+      this.dirty = false
+    }
     this.data = data
     this.failed = false
     this.status = ''
@@ -112,22 +156,23 @@ export class AutoRepairView {
         projectId: data.config.projectId,
         projectName: data.config.projectName,
         concurrency: data.config.concurrency,
-        intervalSeconds: data.config.intervalSeconds
+        intervalSeconds: data.config.intervalSeconds,
+        agentId: data.config.agentId
       }
     }
     this.render()
   }
 
   /// 任何配置变更都重新读取一次；失败保留已显示数据并明确提示。
-  private async run(action: () => Promise<AutoRepairStatus>): Promise<void> {
+  private async run(action: (signal: AbortSignal) => Promise<AutoRepairStatus>, saved = false): Promise<void> {
     if (this.busy || this.disposed) return
     this.busy = true
     const generation = ++this.generation
     this.render()
     try {
-      const data = await action()
+      const data = await action(this.controller.signal)
       if (this.disposed || generation !== this.generation) return
-      this.dirty = false
+      if (saved) this.dirty = false
       this.accept(data)
     } catch (error) {
       if (this.disposed || generation !== this.generation) return
@@ -141,24 +186,25 @@ export class AutoRepairView {
     }
   }
 
-  private enable(): void {
+  private configure(enabled: boolean): void {
     if (!this.context.team) return
-    void this.run(() => request<AutoRepairStatus>('auto.configure', {
+    void this.run(signal => request<AutoRepairStatus>('auto.configure', {
       team: this.context.team,
       projectId: this.local.projectId,
       projectName: this.local.projectId === 'all' ? '' : this.local.projectName,
       concurrency: this.local.concurrency,
       intervalSeconds: this.local.intervalSeconds,
-      enabled: true
-    }))
+      agentId: this.local.agentId,
+      enabled
+    }, signal), true)
   }
 
   private pause(): void {
-    void this.run(() => request<AutoRepairStatus>('auto.pause', { team: this.context.team, reason: '手动暂停' }))
+    void this.run(signal => request<AutoRepairStatus>('auto.pause', { team: this.context.team, reason: '手动暂停' }, signal))
   }
 
   private scan(): void {
-    void this.run(() => request<AutoRepairStatus>('auto.tick', { team: this.context.team }))
+    void this.run(signal => request<AutoRepairStatus>('auto.tick', { team: this.context.team }, signal))
   }
 
   private change(change: () => void): void {
@@ -236,18 +282,39 @@ export class AutoRepairView {
       value => this.change(() => { this.local.intervalSeconds = Number(value) }),
       this.busy || !teamReady
     )
-    const controls = el('div', 'auto-repair-controls', projectField, concurrencyField, intervalField)
+    const agentId = this.local.agentId
+    const agents = this.agentInventory?.agents ?? []
+    const preferred = agents.find(agent => agent.preferred)
+    const missingAgent = agentId !== null && !agents.some(agent => agent.id === agentId)
+    const agentOptions = [
+      { value: '', label: preferred ? `跟随 Orca 默认（${preferred.name}）` : '跟随 Orca 默认' },
+      ...agents.map(agent => ({ value: agent.id, label: agent.name }))
+    ]
+    if (missingAgent)
+      agentOptions.push({ value: agentId, label: `${agentId}（${this.agentInventory ? '不可用' : '待核实'}）` })
+    const agentField = select(
+      '默认 Agent',
+      agentId ?? '',
+      agentOptions,
+      value => this.change(() => { this.local.agentId = value || null }),
+      this.busy || !teamReady
+    )
+    const controls = el('div', 'auto-repair-controls', projectField, agentField, concurrencyField, intervalField)
     const actions = row(
       enabled
         ? button('暂停自动修复', () => this.pause(), this.busy)
-        : button('启用预览', () => this.enable(), this.busy || !teamReady),
-      enabled && this.dirty
-        ? button('应用设置', () => this.enable(), this.busy || !teamReady)
+        : button('启用预览', () => this.configure(true), this.busy || !teamReady),
+      config && this.dirty
+        ? button('应用设置', () => this.configure(enabled), this.busy || !teamReady)
         : null,
       button('立即检查', () => this.scan(), this.busy || !teamReady || !enabled)
     )
     const messages = [
       !teamReady ? notice('请先登录 ONES 并选择团队。') : null,
+      this.agentsFailed ? notice('无法读取本机 Orca 的 Agent 清单；已保留选择，不影响预览。', true) : null,
+      missingAgent && this.agentInventory ? notice(`已选 Agent「${agentId}」不可用，请重新选择。预览仍可继续收集 Bug。`, true) : null,
+      this.agentInventory?.note && !missingAgent ? notice(this.agentInventory.note) : null,
+      this.agentInventory && agents.length > 0 && !preferred && agentId === null ? notice('Orca 未标记默认 Agent，也可在此指定一个。') : null,
       data?.atCapacity ? notice('当前已满载；预览仍会继续收集 Bug。') : null,
       data?.teamMismatch ? notice('自动修复正为另一个团队运行；在此启用会改用当前团队。') : null,
       data?.coverage === 'incomplete' ? notice('扫描不完整；待核对的 Bug 不计入已发现数。') : null,

@@ -16,6 +16,7 @@ import {
 } from './domain/auto-repair.ts'
 import { projectMappingKey, resolveProjectMapping } from './domain/project-mapping.ts'
 import { AppError, requireThat, type Option, type Task, type TaskPage } from './domain/model.ts'
+import type { InstalledAgents } from './adapters/orca-cli.ts'
 
 export const AUTO_REPAIR_CONFIG_KEY = 'auto-repair.authorization.v1'
 const FULL_SCAN_INTERVAL = 10 * 60 * 1000
@@ -31,9 +32,10 @@ type Sessions = { state: AgentSessionState }[]
 
 export type AutoRepairDependencies = {
   listContext(team: string, scope: string): Promise<ListContext>
-  scopeContext(team: string): Promise<ScopeContext>
+  scopeContext(team: string, signal?: AbortSignal): Promise<ScopeContext>
   launchState(scope: string, taskId: string): Promise<PreviewLaunchState>
   projects(): Promise<Option[]>
+  installedAgents(): Promise<InstalledAgents>
   sessions(): Promise<{ sessions: Sessions; truncated: boolean }>
   store: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> }
   now?: () => number
@@ -112,12 +114,23 @@ export class AutoRepair {
     this.schedule()
   }
 
-  async configure(input: AutoRepairConfigureInput): Promise<AutoRepairStatus> {
+  async configure(input: AutoRepairConfigureInput, signal?: AbortSignal): Promise<AutoRepairStatus> {
     await this.load()
     const config = configureInput(input, this.now())
     const next = await this.change(async () => {
-      const context = await this.deps.scopeContext(config.team)
+      signal?.throwIfAborted()
+      const context = await this.deps.scopeContext(config.team, signal)
       context.check()
+      const current = this.authorization
+      const owned = current && !current.revoked && current.scope === context.scope && current.config.team === config.team
+      if (config.agentId !== null && (!owned || current.config.agentId !== config.agentId)) {
+        const { agents } = await this.deps.installedAgents().catch(() => {
+          throw new AppError('cli', '无法核实本机 Orca Agent 清单，未保存新的指定 Agent。')
+        })
+        context.check()
+        requireThat(agents.some(agent => agent.id === config.agentId), 'input', '所选 Agent 已不可用，请重新选择。')
+      }
+      if (!config.enabled && owned && !current.config.enabled) config.pausedReason = current.config.pausedReason
       const authorization = { config, scope: context.scope, revoked: false }
       await this.deps.store.set(AUTO_REPAIR_CONFIG_KEY, authorization)
       this.authorization = authorization

@@ -477,7 +477,7 @@ button.primary { background: var(--orca-primary); color: var(--orca-primary-fore
 .auto-repair-badge[data-state='paused'] { color: var(--orca-destructive); border-color: var(--orca-destructive); }
 .auto-repair-metrics { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--orca-muted-foreground); }
 .auto-repair-metric strong { color: var(--orca-foreground); font-variant-numeric: tabular-nums; }
-.auto-repair-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 8px; }
+.auto-repair-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .auto-repair-controls .field { padding: 0; }
 .auto-repair-items { overflow-x: auto; border: 1px solid var(--orca-border); border-radius: 10px; background: var(--orca-card); }
 .auto-repair-items:focus-visible { outline: 2px solid var(--orca-ring, var(--orca-primary)); outline-offset: 2px; }

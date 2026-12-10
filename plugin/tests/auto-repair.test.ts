@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RepairWorkflow } from '../src/repair.ts'
-import { AutoRepair, AUTO_REPAIR_CONFIG_KEY, type PreviewLaunchState } from '../src/auto-repair.ts'
+import { AutoRepair, AUTO_REPAIR_CONFIG_KEY, type AutoRepairDependencies, type PreviewLaunchState } from '../src/auto-repair.ts'
 import { OrcaCli } from '../src/adapters/orca-cli.ts'
 import { AppError, type Option, type Task, type TaskPage } from '../src/domain/model.ts'
 
@@ -27,6 +27,7 @@ function harness(pages: TaskPage[], options: {
   storageError?: boolean
   scope?: string
   beforePage?: (after: string) => Promise<void>
+  installedAgents?: AutoRepairDependencies['installedAgents']
 } = {}) {
   const store = new Map<string, unknown>()
   let clock = 1_000_000
@@ -47,9 +48,16 @@ function harness(pages: TaskPage[], options: {
         }
       }
     },
-    scopeContext: async () => ({ scope: options.scope ?? 'scope', check: () => {} }),
+    scopeContext: async (_team: string, signal?: AbortSignal) => {
+      const scope = options.scope ?? 'scope'
+      return { scope, check: () => {
+        signal?.throwIfAborted()
+        if (scope !== (options.scope ?? 'scope')) throw new AppError('stale', '账号已变化')
+      } }
+    },
     launchState: async (scope: string, taskId: string) => options.launch?.(scope, taskId) ?? 'none' as const,
     projects: async () => projects,
+    installedAgents: async () => options.installedAgents?.() ?? { agents: [] },
     sessions: async () => ({ sessions: options.sessions ?? [], truncated: options.truncated === true }),
     store: {
       get: async (key: string) => store.get(key) ?? null,
@@ -69,21 +77,115 @@ function harness(pages: TaskPage[], options: {
   }
 }
 
-const enable = (scheduler: AutoRepair, overrides: { projectId?: string; projectName?: string; concurrency?: number } = {}) =>
+const enable = (scheduler: AutoRepair, overrides: Partial<Parameters<AutoRepair['configure']>[0]> = {}, signal?: AbortSignal) =>
   scheduler.configure({
     team: 'team',
-    projectId: overrides.projectId ?? 'all',
-    projectName: overrides.projectName ?? '',
-    concurrency: overrides.concurrency ?? 3,
+    projectId: 'all',
+    projectName: '',
+    concurrency: 3,
     intervalSeconds: 60,
-    enabled: true
-  })
+    agentId: null,
+    enabled: true,
+    ...overrides
+  }, signal)
 
 function latch() {
   let resolve!: () => void
   const promise = new Promise<void>(done => { resolve = done })
   return { promise, resolve }
 }
+
+test('auto repair: pinned Agent round-trips, stays scoped, and can be reset while paused', async () => {
+  const options = {
+    scope: 'account-one',
+    installedAgents: async () => ({ agents: [{ id: 'codex', name: 'Codex', preferred: false }] })
+  }
+  const { scheduler, restore, listCalls } = harness([{ items: [], nextCursor: null }], options)
+  try {
+    assert.equal((await enable(scheduler, { agentId: 'codex' })).config?.agentId, 'codex')
+    assert.equal((await scheduler.pause('手动暂停', 'team')).config?.agentId, 'codex')
+    assert.equal((await scheduler.status('another-team')).config, null)
+    scheduler.stop()
+    const restarted = restore()
+    try {
+      assert.equal((await restarted.status('team')).config?.agentId, 'codex')
+      assert.equal((await restarted.resume('team')).config?.agentId, 'codex')
+      await restarted.pause('手动暂停', 'team')
+      const before = listCalls()
+      const saved = await enable(restarted, { enabled: false, agentId: null })
+      assert.equal(saved.config?.agentId, null)
+      assert.equal(saved.config?.enabled, false)
+      assert.equal(saved.config?.pausedReason, '手动暂停')
+      assert.equal(listCalls(), before)
+      options.scope = 'account-two'
+      assert.equal((await restarted.status('team')).config, null)
+    } finally { restarted.stop() }
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: missing or unreadable Agent never replaces preference or blocks collecting Bugs', async () => {
+  let inventoryReads = 0
+  const options = {
+    installedAgents: async () => {
+      inventoryReads++
+      return { agents: [{ id: 'codex', name: 'Codex', preferred: false }] }
+    }
+  }
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const { scheduler, store } = harness([{ items: [task('a', 1, source)], nextCursor: null }], options)
+  try {
+    await enable(scheduler, { agentId: 'codex' })
+    options.installedAgents = async () => ({ agents: [] })
+    const previous = store.get(AUTO_REPAIR_CONFIG_KEY)
+    await assert.rejects(enable(scheduler, { agentId: 'other' }), /已不可用/)
+    assert.equal(store.get(AUTO_REPAIR_CONFIG_KEY), previous)
+    options.installedAgents = async () => { throw new AppError('cli', 'fixture error') }
+    await assert.rejects(enable(scheduler, { agentId: 'other' }), /未保存/)
+    assert.equal(store.get(AUTO_REPAIR_CONFIG_KEY), previous)
+    assert.equal((await scheduler.tick('team')).queued, 1)
+    const saved = await enable(scheduler, { agentId: 'codex', concurrency: 1 })
+    assert.equal(saved.config?.agentId, 'codex')
+    assert.equal(saved.config?.concurrency, 1)
+    assert.equal(saved.queued, 1)
+    assert.equal(inventoryReads, 1)
+    assert.equal((await enable(scheduler)).config?.agentId, null)
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: late Agent inventory cannot save a choice after account change or cancellation', async () => {
+  for (const cancel of [false, true]) {
+    const reached = latch(), release = latch()
+    const controller = new AbortController()
+    const options = {
+      scope: 'account-one',
+      installedAgents: async () => {
+        reached.resolve()
+        await release.promise
+        return { agents: [{ id: 'codex', name: 'Codex', preferred: false }] }
+      }
+    }
+    const { scheduler, store } = harness([{ items: [], nextCursor: null }], options)
+    try {
+      const saving = enable(scheduler, { agentId: 'codex' }, controller.signal)
+      await reached.promise
+      if (cancel) controller.abort()
+      else options.scope = 'account-two'
+      release.resolve()
+      await assert.rejects(saving, cancel ? /abort/i : /账号已变化/)
+      assert.equal(store.has(AUTO_REPAIR_CONFIG_KEY), false)
+    } finally { release.resolve(); scheduler.stop() }
+  }
+})
+
+test('auto repair: installed Agent inventory is local and strict, without manual repair fallback', async () => {
+  const cli = new OrcaCli(async (args, cwd) => {
+    assert.deepEqual(args, ['agent', 'installed'])
+    assert.equal(cwd, undefined)
+    return { agents: [{ id: 'codex', name: 'Codex', default: true }] }
+  })
+  assert.deepEqual((await cli.installedAgents()).agents, [{ id: 'codex', name: 'Codex', preferred: true }])
+  await assert.rejects(new OrcaCli(async () => { throw new AppError('cli', 'fixture missing command') }).installedAgents(), /missing command/)
+})
 
 test('auto repair: queues only the selected project and default statuses', async () => {
   const source = { id: 'ones', name: 'Sidus Link Pro' }
