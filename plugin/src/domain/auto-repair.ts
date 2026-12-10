@@ -1,0 +1,183 @@
+import { AppError, id, requireThat, text, type Option, type Task } from './model.ts'
+
+/// 自动修复只处理明确可接管的缺陷状态；其它状态可能有人正在处理。
+export const AUTO_REPAIR_STATUSES = ['待处理', '重新打开'] as const
+export const AUTO_REPAIR_CONCURRENCY_MAX = 3
+export const AUTO_REPAIR_INTERVAL_MIN = 30
+export const AUTO_REPAIR_INTERVAL_MAX = 300
+export const AUTO_REPAIR_QUEUE_LIMIT = 100
+
+export type AutoRepairMode = 'preview'
+export type AgentSessionState = 'working' | 'blocked' | 'waiting' | 'done'
+export type AutoRepairItemState = 'queued' | 'skipped'
+
+export type AutoRepairConfig = {
+  schema: 1
+  enabled: boolean
+  team: string
+  projectId: string
+  projectName: string
+  concurrency: number
+  intervalSeconds: number
+  statuses: string[]
+  mode: AutoRepairMode
+  pausedReason: string
+  updatedAt: number
+}
+
+export type AutoRepairConfigureInput = {
+  team: string
+  projectId: string
+  projectName: string
+  concurrency: number
+  intervalSeconds: number
+  enabled: boolean
+}
+
+export type AutoRepairItem = {
+  taskId: string
+  number: number
+  name: string
+  projectId: string
+  projectName: string
+  status: string
+  state: AutoRepairItemState
+  reason: string
+  discoveredAt: number
+}
+
+export type AutoRepairStatus = {
+  mode: AutoRepairMode
+  config: AutoRepairConfig | null
+  running: boolean
+  working: number
+  blocked: number
+  waiting: number
+  sessionsKnown: boolean
+  atCapacity: boolean
+  queued: number
+  skipped: number
+  matched: number
+  coverage: 'unchecked' | 'reconciled' | 'incomplete' | 'stale'
+  reapprovalRequired: boolean
+  items: AutoRepairItem[]
+  lastScanAt: number | null
+  lastFullScanAt: number | null
+  lastError: string
+  cliAvailable: boolean
+  teamMismatch: boolean
+}
+
+const integer = (value: unknown, min: number, max: number): number => {
+  requireThat(typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max, 'input', '自动修复参数超出允许范围。')
+  return value
+}
+
+const state = (value: unknown): AgentSessionState => {
+  requireThat(value === 'working' || value === 'blocked' || value === 'waiting' || value === 'done', 'schema', 'Orca Agent 会话状态未知。')
+  return value
+}
+export const agentState = state
+
+/// 配置属于持久数据；读取时校验失败返回 null，不沿用损坏配置。
+export function readAutoRepairConfig(value: unknown): AutoRepairConfig | null {
+  try {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+    const raw = value as Record<string, unknown>
+    requireThat(raw.schema === 1 && raw.mode === 'preview', 'schema', '自动修复配置版本不匹配。')
+    requireThat(typeof raw.enabled === 'boolean', 'schema', '自动修复启用状态无效。')
+    requireThat(typeof raw.pausedReason === 'string' && raw.pausedReason.length <= 500, 'schema', '自动修复暂停原因无效。')
+    const config: AutoRepairConfig = {
+      schema: 1,
+      enabled: raw.enabled,
+      team: id(raw.team),
+      projectId: raw.projectId === 'all' ? 'all' : id(raw.projectId),
+      projectName: raw.projectName === '' ? '' : text(raw.projectName, 500),
+      concurrency: integer(raw.concurrency, 1, AUTO_REPAIR_CONCURRENCY_MAX),
+      intervalSeconds: integer(raw.intervalSeconds, AUTO_REPAIR_INTERVAL_MIN, AUTO_REPAIR_INTERVAL_MAX),
+      statuses: [...AUTO_REPAIR_STATUSES],
+      mode: 'preview',
+      pausedReason: raw.pausedReason,
+      updatedAt: integer(raw.updatedAt, 0, Number.MAX_SAFE_INTEGER)
+    }
+    requireThat(config.projectId === 'all' || config.projectName.length > 0, 'schema', '自动修复项目名称缺失。')
+    return config
+  } catch {
+    return null
+  }
+}
+
+/// 用户输入必须完整合法；不猜测并发或间隔。
+export function configureInput(input: AutoRepairConfigureInput, now: number): AutoRepairConfig {
+  const projectId = input.projectId === 'all' ? 'all' : id(input.projectId)
+  const projectName = projectId === 'all' ? '' : text(input.projectName, 500)
+  return {
+    schema: 1,
+    enabled: input.enabled === true,
+    team: id(input.team),
+    projectId,
+    projectName,
+    concurrency: integer(input.concurrency, 1, AUTO_REPAIR_CONCURRENCY_MAX),
+    intervalSeconds: integer(input.intervalSeconds, AUTO_REPAIR_INTERVAL_MIN, AUTO_REPAIR_INTERVAL_MAX),
+    statuses: [...AUTO_REPAIR_STATUSES],
+    mode: 'preview',
+    pausedReason: '',
+    updatedAt: now
+  }
+}
+
+/// 只有选中项目和默认状态范围内的缺陷才进入预览队列；
+/// 过滤掉的项目不属于“跳过”，不占用队列表格。
+export function inAutoRepairScope(task: Task, config: AutoRepairConfig): boolean {
+  if (config.projectId !== 'all' && task.project.id !== config.projectId) return false
+  return config.statuses.includes(task.status.name)
+}
+
+export function autoRepairItem(
+  task: Task,
+  discoveredAt: number,
+  outcome: { state: AutoRepairItemState; reason?: string }
+): AutoRepairItem {
+  return {
+    taskId: task.id,
+    number: task.number,
+    name: task.name,
+    projectId: task.project.id,
+    projectName: task.project.name,
+    status: task.status.name,
+    state: outcome.state,
+    reason: outcome.reason ?? '',
+    discoveredAt
+  }
+}
+
+export function sortAutoRepairItems(items: AutoRepairItem[]): AutoRepairItem[] {
+  return [...items].sort((a, b) => a.number - b.number || a.taskId.localeCompare(b.taskId))
+}
+
+/// 队列上限内优先保留可派发条目，避免跳过项挤掉真实待修复单。
+export function limitAutoRepairQueue(items: AutoRepairItem[], limit = AUTO_REPAIR_QUEUE_LIMIT): AutoRepairItem[] {
+  const sorted = sortAutoRepairItems(items)
+  const queued = sorted.filter(item => item.state === 'queued')
+  const skipped = sorted.filter(item => item.state === 'skipped')
+  return [...queued.slice(0, limit), ...skipped.slice(0, Math.max(0, limit - Math.min(queued.length, limit)))]
+}
+
+export function sessionCounts(sessions: readonly { state: AgentSessionState }[]) {
+  return {
+    working: sessions.filter(session => session.state === 'working').length,
+    blocked: sessions.filter(session => session.state === 'blocked').length,
+    waiting: sessions.filter(session => session.state === 'waiting').length
+  }
+}
+
+export function autoRepairPauseReason(error: unknown): string | null {
+  if (!(error instanceof AppError)) return null
+  if (error.code === 'forbidden') return 'ONES 已拒绝访问；已隐藏队列，请核对权限后重新启用。'
+  if (error.code === 'auth' || error.code === 'stale' || error.code === 'identity')
+    return 'ONES 登录或身份已变化，请重新登录后继续。'
+  return null
+}
+
+/// 面板与 Worker 共用的项目选项；不去重、不猜测名称。
+export type AutoRepairProject = Option

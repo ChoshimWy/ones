@@ -461,9 +461,11 @@ export class Workbench {
     }
     return { scope: this.scope(client), check }
   }
-  async repairListContext(team: string, signal?: AbortSignal) {
+  async repairListContext(team: string, signal?: AbortSignal, expectedScope?: string) {
     await this.ensureOnesReady()
     const identity = this.identity(), client = this.ones(team)
+    const scope = this.scope(client)
+    requireThat(expectedScope === undefined || expectedScope === scope, 'identity', '当前 ONES 账号已变化。')
     const check = () => {
       signal?.throwIfAborted()
       requireThat(identity === this.identity(), 'stale', '账号已变化，请重新读取执行记录。')
@@ -472,7 +474,7 @@ export class Workbench {
     const reader = await client.repairReader(signal)
     check()
     return {
-      scope: this.scope(client), check,
+      scope, check,
       readTask: async (taskId: string) => {
         check()
         const task = await reader.task(taskId)

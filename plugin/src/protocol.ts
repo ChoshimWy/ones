@@ -6,6 +6,7 @@ import type { TransitionInput } from './adapters/ones-transitions.ts'
 import type { RepairPreparation, RepairRecord } from './repair.ts'
 import type { BugDetail, Discussion, Attachment, DetailPage } from './adapters/bug-details.ts'
 import type { MediaChunk } from './adapters/bug-media.ts'
+import type { AutoRepairConfigureInput, AutoRepairStatus } from './domain/auto-repair.ts'
 import type { Allocation, Attendance, Option, Preview, Site, Status, Task, TaskPage, Worklog } from './domain/model.ts'
 export type Answer<T> = { ok: true; value: T } | { ok: false; error: { code: string; message: string } }
 export type LoginInput = { site: Site; account: string; password: string; httpAcknowledged: boolean; remember?: boolean }
@@ -34,6 +35,11 @@ declare module 'orca' {
     'bugs.businessPreview': { input: Omit<BusinessInput,'goal'>; output: Answer<BusinessPreview> }
     'bugs.businessSubmit': { input: { previewId:string;confirmed:boolean }; output: Answer<BusinessResult> }
     'status': { output: Answer<Status> }
+    'auto.status': { input: { team?: string }; output: Answer<AutoRepairStatus> }
+    'auto.tick': { input: { team?: string }; output: Answer<AutoRepairStatus> }
+    'auto.configure': { input: AutoRepairConfigureInput; output: Answer<AutoRepairStatus> }
+    'auto.pause': { input: { reason?: string; team?: string }; output: Answer<AutoRepairStatus> }
+    'auto.resume': { input: { team?: string }; output: Answer<AutoRepairStatus> }
     'auth.login': { input: LoginInput; output: Answer<Status> }
     'auth.forget': { input: { site: Site }; output: Answer<Status> }
     'auth.logout': { input: { site: Site }; output: Answer<Status> }

@@ -203,7 +203,10 @@ test('project follow service: authenticated candidates select by current project
 test('repair list service: scopes all-status bugs without detail, revokes on logout and cancellation', async () => {
   const f = fixture();
   const controller = new AbortController();
-  const context = await f.service.repairListContext('team', controller.signal);
+  await assert.rejects(f.service.repairListContext('team', controller.signal, 'wrong-scope'), /账号已变化/);
+  assert.equal(f.methods.length, 0);
+  const owner = await f.service.repairCacheContext('team');
+  const context = await f.service.repairListContext('team', controller.signal, owner.scope);
   const page = await context.readPage('');
   assert.equal(page.items[0]?.id, 'bug');
   assert.equal(page.nextCursor, null);

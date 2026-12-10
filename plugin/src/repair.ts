@@ -40,6 +40,14 @@ export class RepairWorkflow {
   private async existing(key: string): Promise<RepairRecord | null> {
     return (await new RepairJournal(this.root).entries(key)).at(-1)?.record ?? null
   }
+  /// 预览使用和手动启动相同的账本，不导入或改写回执缓存。
+  async previewLaunchState(scope: string, taskId: string): Promise<'none' | 'recorded' | 'failed' | 'unknown'> {
+    const latest = await this.existing(this.key(scope, taskId))
+    if (!latest) return 'none'
+    if (latest.phase === 'failed') return 'failed'
+    if (latest.state === 'unknown' || latest.phase === 'preparing' || latest.phase === 'launching') return 'unknown'
+    return 'recorded'
+  }
   async history(detailId: string): Promise<{ record: RepairRecord; report?: RepairReport }[]> {
     const context = await this.service.repairContext(detailId)
     if (!await this.hasRoot()) return []

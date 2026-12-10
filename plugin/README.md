@@ -110,6 +110,14 @@ orca plugin dev unload ./plugin
 
 到达修复中后重新收集权威 Bug 内容；启动前再次确认仍处于预览目标状态。CLI 启动失败保留真实修复中状态，结果 unknown 保留防重发账本。状态提交与修复启动不是跨系统事务，不承诺回滚或远端 CAS。
 
+## 自动修复队列（只读预览）
+
+在「我的 Bug → 自动修复队列」选择一个项目或「全部项目」，设置并发上限和检查间隔，再点击「启用预览」。Orca 运行期间会持续收集本人负责的「待处理」「重新打开」缺陷。卡片显示本机 Orca 的执行中会话数、队列和跳过原因；达到上限仍会收集。可「立即检查」或暂停。
+
+切换项目或重启后重新扫描；退出、切换 ONES 账号或权限被拒会隐藏队列并要求重新启用。卡片区分匹配数与展示数（最多 100 条），扫描触顶时提示结果不完整。
+
+本版不创建修复 Worktree、不启动 Agent，也不修改 ONES。并发数字只用于预览。具体范围与限制见 [REQ-ONES-005](../docs/orca-plugin-plan.md#req-ones-005自动修复队列只读预览)。
+
 ## Agent 完成回执
 
 Agent 开始前读取消息指定的 `receipt-instructions.md`，按其中完整 JSON 模板原子写入绑定的 `result.json`，权限 0600。只回写结果（可用临时文件原子替换），不改协议/媒体；无法读写须报告阻塞，不谎报回传。不自动 Git 交付、写 ONES 或写数据库。新协议顶层仅允许 `runId/revision/token/reportVersion/reportSequence/rootCause/solution/impact/repair/validation/delivery/sourceIdentity`：

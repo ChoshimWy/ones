@@ -2,8 +2,10 @@ import { execFile } from 'node:child_process'
 import { isAbsolute, join } from 'node:path'
 import { homedir } from 'node:os'
 import { AppError, record, requireThat, text, type Option } from '../domain/model.ts'
+import type { AgentSessionState } from '../domain/auto-repair.ts'
 
 export type SessionObservation = { state: 'running' | 'stopped' | 'unknown'; reason: string }
+export type SessionRow = { orcaSessionId: string; state: AgentSessionState; worktreeId: string; title?: string }
 export type LocalTarget = { projectId: string; name: string; path: string; selector: string }
 export type AgentChoice = { id: string; name: string; preferred: boolean }
 export type InstalledAgents = { agents: AgentChoice[]; note?: string }
@@ -46,6 +48,29 @@ export const runCli: CliRunner = (args, cwd) => new Promise((resolve, reject) =>
 })
 export class OrcaCli {
   constructor(private run: CliRunner = runCli) {}
+  /// 本机全部 Agent 会话的只读快照；只信任完整清单，不猜测被截断的行。
+  async sessions(): Promise<{ sessions: SessionRow[]; truncated: boolean }> {
+    const result = await this.run(['agent', 'list', '--environment', 'local'])
+    requireThat(result.truncated === false, 'partial', 'Orca Agent 会话列表不完整。')
+    requireThat(Array.isArray(result.agents), 'schema', 'Orca Agent 会话列表缺失。')
+    const seen = new Set<string>()
+    const sessions = (result.agents as unknown[]).map(value => {
+      const row = record(value)
+      const orcaSessionId = text(row.orcaSessionId, 1000)
+      requireThat(!seen.has(orcaSessionId), 'partial', 'Orca Agent 会话存在重复标识。')
+      seen.add(orcaSessionId)
+      const rawState = row.state
+      requireThat(rawState === 'working' || rawState === 'blocked' || rawState === 'waiting' || rawState === 'done', 'schema', 'Orca Agent 会话状态未知。')
+      const state = rawState as AgentSessionState
+      return {
+        orcaSessionId,
+        state,
+        worktreeId: typeof row.worktreeId === 'string' ? row.worktreeId : '',
+        ...(typeof row.title === 'string' && row.title ? { title: row.title.slice(0, 200) } : {})
+      }
+    })
+    return { sessions, truncated: false }
+  }
   async sessionStatus(_receipt: LaunchReceipt): Promise<SessionObservation> {
     // Installed CLI exposes chat rename, not a session-ID-bound execution query.
     // worktree ps / terminal absence is not proof a structured Agent stopped.

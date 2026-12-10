@@ -1,0 +1,397 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { RepairWorkflow } from '../src/repair.ts'
+import { AutoRepair, AUTO_REPAIR_CONFIG_KEY, type PreviewLaunchState } from '../src/auto-repair.ts'
+import { OrcaCli } from '../src/adapters/orca-cli.ts'
+import { AppError, type Option, type Task, type TaskPage } from '../src/domain/model.ts'
+
+const task = (id: string, number: number, project: Option, status = '待处理'): Task => ({
+  id,
+  number,
+  name: `Bug ${number}`,
+  project,
+  issueType: { id: 'bug', name: '缺陷' },
+  status: { id: status, name: status }
+})
+
+function harness(pages: TaskPage[], options: {
+  projects?: Option[]
+  sessions?: { state: 'working' | 'blocked' | 'waiting' | 'done' }[]
+  launch?: (scope: string, taskId: string) => Promise<PreviewLaunchState>
+  truncated?: boolean
+  listError?: AppError
+  storageError?: boolean
+  scope?: string
+  beforePage?: (after: string) => Promise<void>
+} = {}) {
+  const store = new Map<string, unknown>()
+  let clock = 1_000_000
+  let listCalls = 0
+  const projects = options.projects ?? [{ id: 'local', name: 'SidusLinkPro' }]
+  const deps = {
+    listContext: async () => {
+      listCalls++
+      if (options.listError) throw options.listError
+      return {
+        scope: options.scope ?? 'scope',
+        check: () => {},
+        readPage: async (after: string) => {
+          await options.beforePage?.(after)
+          const index = after === '' ? 0 : Number(after)
+          const page = pages[Math.min(index, pages.length - 1)]!
+          return { ...page, nextCursor: index + 1 < pages.length ? String(index + 1) : null }
+        }
+      }
+    },
+    scopeContext: async () => ({ scope: options.scope ?? 'scope', check: () => {} }),
+    launchState: async (scope: string, taskId: string) => options.launch?.(scope, taskId) ?? 'none' as const,
+    projects: async () => projects,
+    sessions: async () => ({ sessions: options.sessions ?? [], truncated: options.truncated === true }),
+    store: {
+      get: async (key: string) => store.get(key) ?? null,
+      set: async (key: string, value: unknown) => {
+        if (options.storageError) throw new Error('fixture: storage write failed')
+        store.set(key, value)
+      }
+    },
+    now: () => clock
+  }
+  return {
+    scheduler: new AutoRepair(deps),
+    restore: () => new AutoRepair(deps),
+    store,
+    advance: (ms: number) => { clock += ms },
+    listCalls: () => listCalls
+  }
+}
+
+const enable = (scheduler: AutoRepair, overrides: { projectId?: string; projectName?: string; concurrency?: number } = {}) =>
+  scheduler.configure({
+    team: 'team',
+    projectId: overrides.projectId ?? 'all',
+    projectName: overrides.projectName ?? '',
+    concurrency: overrides.concurrency ?? 3,
+    intervalSeconds: 60,
+    enabled: true
+  })
+
+function latch() {
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('auto repair: queues only the selected project and default statuses', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const other = { id: 'other', name: 'Other' }
+  const { scheduler } = harness([{
+    items: [
+      task('a', 2, source),
+      task('b', 1, source, '重新打开'),
+      task('c', 3, source, '修复中'),
+      task('d', 4, other)
+    ],
+    nextCursor: null
+  }])
+  try {
+    const status = await enable(scheduler, { projectId: 'ones', projectName: 'Sidus Link Pro' })
+    assert.deepEqual(status.items.map(item => [item.number, item.state]), [[1, 'queued'], [2, 'queued']])
+    assert.equal(status.queued, 2)
+    assert.equal(status.skipped, 0)
+    assert.equal(status.lastScanAt, 1_000_000)
+    assert.equal(status.lastFullScanAt, 1_000_000)
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: existing records and unmapped projects are skipped with reasons', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const unmapped = { id: 'other', name: 'No Local Project' }
+  const { scheduler } = harness([{
+    items: [task('a', 1, source), task('b', 2, unmapped)],
+    nextCursor: null
+  }], { launch: async (_scope, id) => id === 'a' ? 'recorded' : 'none' })
+  try {
+    const status = await enable(scheduler)
+    assert.deepEqual(status.items.map(item => [item.taskId, item.state, item.reason]), [
+      ['a', 'skipped', '已有执行记录'],
+      ['b', 'skipped', '项目未映射']
+    ])
+    assert.equal(status.queued, 0)
+    assert.equal(status.skipped, 2)
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: counts only working sessions and respects concurrency', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const { scheduler } = harness([{ items: [task('a', 1, source)], nextCursor: null }], {
+    sessions: [{ state: 'working' }, { state: 'working' }, { state: 'blocked' }]
+  })
+  try {
+    const status = await enable(scheduler, { concurrency: 2 })
+    assert.equal(status.working, 2)
+    assert.equal(status.blocked, 1)
+    assert.equal(status.atCapacity, true)
+    assert.equal(status.sessionsKnown, true)
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: pausing stops scanning and resuming scans again', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const harnessed = harness([{ items: [task('a', 1, source)], nextCursor: null }])
+  const { scheduler } = harnessed
+  try {
+    await enable(scheduler)
+    const afterEnable = harnessed.listCalls()
+    const paused = await scheduler.pause()
+    assert.equal(paused.config?.enabled, false)
+    assert.equal(paused.config?.pausedReason, '已暂停')
+    await scheduler.tick('team')
+    assert.equal(harnessed.listCalls(), afterEnable)
+    const resumed = await scheduler.resume('team')
+    assert.equal(resumed.config?.enabled, true)
+    assert.equal(harnessed.listCalls(), afterEnable + 1)
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: ONES identity failure pauses the whole queue', async () => {
+  const { scheduler } = harness([{ items: [], nextCursor: null }], { listError: new AppError('auth', '登录已过期。') })
+  try {
+    const status = await enable(scheduler)
+    assert.equal(status.config, null)
+    assert.equal(status.reapprovalRequired, true)
+    assert.match(status.lastError, /登录或身份/)
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: truncated sessions are reported and do not dispatch anything', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const { scheduler, store } = harness([{ items: [task('a', 1, source)], nextCursor: null }], { truncated: true })
+  try {
+    const status = await enable(scheduler)
+    assert.equal(status.sessionsKnown, false)
+    assert.equal(status.cliAvailable, false)
+    assert.equal(status.queued, 1)
+    assert.match(status.lastError, /会话/)
+    assert.deepEqual([...store.keys()], [AUTO_REPAIR_CONFIG_KEY])
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: full reconciliation drops tasks that left the list', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const pages: TaskPage[] = [{ items: [task('a', 1, source), task('b', 2, source)], nextCursor: null }]
+  const { scheduler, advance } = harness(pages)
+  try {
+    await enable(scheduler)
+    pages[0] = { items: [task('b', 2, source)], nextCursor: null }
+    advance(11 * 60 * 1000)
+    const status = await scheduler.tick('team')
+    assert.deepEqual(status.items.map(item => item.taskId), ['b'])
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: increment adds new bugs, removes visibly ineligible bugs and keeps unseen pages', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const pages: TaskPage[] = [
+    { items: [task('a', 1, source)], nextCursor: '1' },
+    { items: [task('b', 2, source)], nextCursor: null }
+  ]
+  const { scheduler, advance } = harness(pages)
+  try {
+    assert.deepEqual((await enable(scheduler)).items.map(item => item.taskId), ['a', 'b'])
+    pages[0] = { items: [task('a', 1, source, '修复中'), task('c', 3, source)], nextCursor: '1' }
+    advance(60_000)
+    const status = await scheduler.tick('team')
+    assert.deepEqual(status.items.map(item => item.taskId), ['b', 'c'])
+    assert.equal(status.lastFullScanAt, 1_000_000)
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: changing project discards the in-flight queue from the previous project', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const other = { id: 'other', name: 'Other' }
+  const reached = latch()
+  const release = latch()
+  const { scheduler, store } = harness([{ items: [task('a', 1, source), task('b', 2, other)], nextCursor: null }], {
+    beforePage: async () => {
+      reached.resolve()
+      await release.promise
+    }
+  })
+  try {
+    const first = enable(scheduler, { projectId: source.id, projectName: source.name })
+    await reached.promise
+    const second = enable(scheduler, { projectId: other.id, projectName: other.name })
+    await new Promise(resolve => setImmediate(resolve))
+    release.resolve()
+    await first
+    assert.deepEqual((await second).items.map(item => item.taskId), ['b'])
+    assert.deepEqual([...store.keys()], [AUTO_REPAIR_CONFIG_KEY])
+  } finally { release.resolve(); scheduler.stop() }
+})
+
+test('auto repair: status does not show another team or account queue', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const options = { scope: 'account-one' }
+  const { scheduler, listCalls, restore } = harness([{ items: [task('a', 1, source)], nextCursor: null }], options)
+  try {
+    assert.equal((await enable(scheduler)).queued, 1)
+    const otherTeam = await scheduler.status('another-team')
+    assert.equal(otherTeam.teamMismatch, true)
+    assert.deepEqual(otherTeam.items, [])
+    options.scope = 'account-two'
+    const before = listCalls()
+    const otherAccount = await scheduler.tick('team')
+    assert.deepEqual(otherAccount.items, [])
+    assert.equal(otherAccount.lastScanAt, null)
+    assert.equal(otherAccount.reapprovalRequired, true)
+    assert.equal(listCalls(), before)
+    await assert.rejects(scheduler.resume('team'), /重新启用/)
+    const restarted = restore()
+    try {
+      await restarted.start()
+      assert.equal((await restarted.status('team')).reapprovalRequired, true)
+      assert.equal(listCalls(), before)
+      assert.equal((await enable(restarted)).queued, 1)
+    } finally { restarted.stop() }
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: Orca adapter uses the local agent inventory and rejects partial or duplicate results', async () => {
+  const agent = { orcaSessionId: 'orca_session_id:fixture', state: 'working', hostId: 'local' }
+  const complete = new OrcaCli(async args => {
+    assert.deepEqual(args, ['agent', 'list', '--environment', 'local'])
+    return { agents: [agent], truncated: false }
+  })
+  assert.deepEqual((await complete.sessions()).sessions.map(session => session.state), ['working'])
+  const partial = new OrcaCli(async () => ({ agents: [agent], truncated: true }))
+  await assert.rejects(partial.sessions(), /不完整/)
+  const duplicate = new OrcaCli(async () => ({ agents: [agent, agent], truncated: false }))
+  await assert.rejects(duplicate.sessions(), /重复标识/)
+})
+
+test('auto repair: restart ignores legacy snapshots and rebuilds the saved project from scratch', async () => {
+  const a = { id: 'alpha', name: 'Alpha' }
+  const b = { id: 'beta', name: 'Beta' }
+  const options = { projects: [a, b], storageError: false }
+  const { scheduler, store, restore } = harness([{ items: [task('a', 1, a), task('b', 2, b)], nextCursor: null }], options)
+  try {
+    const first = await enable(scheduler, { projectId: a.id, projectName: a.name })
+    store.set('auto-repair.queue.v1', { team: 'team', scope: 'scope', items: first.items, lastFullScanAt: first.lastFullScanAt })
+    options.storageError = true
+    await assert.rejects(enable(scheduler, { projectId: b.id, projectName: b.name }), /storage/)
+    assert.deepEqual((await scheduler.status('team')).items.map(item => item.taskId), ['a'])
+    options.storageError = false
+    await enable(scheduler, { projectId: b.id, projectName: b.name })
+  } finally { scheduler.stop() }
+  const restarted = restore()
+  try {
+    const before = await restarted.status('team')
+    assert.equal(before.config?.projectId, 'beta')
+    assert.equal(before.coverage, 'unchecked')
+    assert.deepEqual(before.items, [])
+    await restarted.start()
+    const after = await restarted.status('team')
+    assert.equal(after.coverage, 'reconciled')
+    assert.deepEqual(after.items.map(item => item.taskId), ['b'])
+  } finally { restarted.stop() }
+})
+
+test('auto repair: a temporary failure keeps a stale snapshot; permission revocation clears it', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const options: { listError?: AppError } = {}
+  const { scheduler } = harness([{ items: [task('a', 1, source)], nextCursor: null }], options)
+  try {
+    await enable(scheduler)
+    options.listError = new AppError('network', 'fixture: timeout')
+    const transient = await scheduler.tick('team')
+    assert.equal(transient.coverage, 'stale')
+    assert.equal(transient.queued, 1)
+    options.listError = new AppError('forbidden', 'fixture: forbidden')
+    const denied = await scheduler.tick('team')
+    assert.equal(denied.reapprovalRequired, true)
+    assert.deepEqual(denied.items, [])
+    assert.equal(denied.lastScanAt, null)
+    await assert.rejects(scheduler.resume('team'), /重新启用/)
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: after logout an old in-flight response cannot republish the queue', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const reached = latch()
+  const release = latch()
+  const { scheduler } = harness([{ items: [task('a', 1, source)], nextCursor: null }], {
+    beforePage: async () => { reached.resolve(); await release.promise }
+  })
+  try {
+    const scan = enable(scheduler)
+    await reached.promise
+    await scheduler.revokeAccess('fixture: logout')
+    release.resolve()
+    await scan
+    const status = await scheduler.status('team')
+    assert.equal(status.reapprovalRequired, true)
+    assert.deepEqual(status.items, [])
+    await assert.rejects(scheduler.resume('team'), /重新启用/)
+  } finally { release.resolve(); scheduler.stop() }
+})
+
+test('auto repair: incomplete full scan still ingests increments and counts beyond the display limit', async () => {
+  const source = { id: 'ones', name: 'Sidus Link Pro' }
+  const pages = Array.from({ length: 101 }, (_, index) => ({
+    items: [task('old-' + index, index + 10, source)], nextCursor: null
+  }))
+  pages[0]!.items.push(task('extra', 150, source))
+  const { scheduler } = harness(pages)
+  try {
+    const first = await enable(scheduler)
+    assert.equal(first.coverage, 'incomplete')
+    assert.equal(first.matched, 101)
+    assert.equal(first.items.length, 100)
+    assert.equal(first.lastFullScanAt, null)
+    pages[0]!.items.push(task('new', 1, source))
+    const next = await scheduler.tick('team')
+    assert.equal(next.coverage, 'incomplete')
+    assert.equal(next.matched, 102)
+    assert.equal(next.items[0]?.taskId, 'new')
+  } finally { scheduler.stop() }
+})
+
+test('auto repair: real journal is scoped and read without changing the journal or opening a receipt cache', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ones-auto-ledger-'))
+  const root = join(dir, 'journal')
+  const service = {
+    repairContext: async () => { throw new Error('detail not needed') },
+    collectRepair: async () => { throw new Error('launch not allowed') }
+  }
+  const workflow = new RepairWorkflow(service, { get: async () => null, set: async () => {}, delete: async () => {} }, undefined, root)
+  try {
+    await mkdir(root, { mode: 0o700 })
+    const write = async (taskId: string, state: string, phase: string) => {
+      const name = createHash('sha256').update(JSON.stringify(['scope', taskId])).digest('hex') + '.json'
+      const path = join(root, name)
+      const bytes = JSON.stringify({ state, phase, projectId: 'local', projectName: 'Fixture', createdAt: 1 })
+      await writeFile(path, bytes, { mode: 0o600 })
+      return { path, bytes }
+    }
+    const recorded = await write('a', 'sent', 'settled')
+    await write('b', 'unknown', 'launching')
+    await write('c', 'unknown', 'failed')
+    const source = { id: 'ones', name: 'Sidus Link Pro' }
+    const { scheduler } = harness([{ items: ['a', 'b', 'c', 'd'].map((id, i) => task(id, i + 1, source)), nextCursor: null }], {
+      launch: (scope, id) => workflow.previewLaunchState(scope, id)
+    })
+    try {
+      const status = await enable(scheduler)
+      assert.deepEqual(status.items.map(item => [item.taskId, item.reason]), [
+        ['d', ''], ['a', '已有执行记录'], ['b', '启动结果待核对'], ['c', '上次执行失败，请手动确认重试']
+      ])
+      assert.equal(await workflow.previewLaunchState('other-scope', 'a'), 'none')
+      assert.deepEqual(await readdir(dir), ['journal'])
+      assert.equal(await readFile(recorded.path, 'utf8'), recorded.bytes)
+    } finally { scheduler.stop() }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})

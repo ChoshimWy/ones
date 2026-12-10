@@ -1,12 +1,12 @@
 ---
 document_id: VR-ONES-PLUGIN-001
 document_type: verification-report
-version: "0.6.0"
+version: "0.7.1"
 status: draft
 owner: "Main：实施与定向验证"
-related_requirements: ["REQ-ONES-001", "REQ-ONES-002", "REQ-ONES-003", "REQ-ONES-004"]
+related_requirements: ["REQ-ONES-001", "REQ-ONES-002", "REQ-ONES-003", "REQ-ONES-004", "REQ-ONES-005"]
 related_documents: ["IMP-ONES-PLUGIN-001: orca-plugin-plan.md", "TSD-ONES-001: ones-api-integration.md", "TSD-COHO-001: coho-attendance-api.md"]
-updated_at: "2026-11-10"
+updated_at: "2026-12-10"
 source_identity: "本次文档基线 main@cc0cdfb8e1335e72ca2eaf894c8855010e94b801；EV-ONES-006 不属于插件执行；历史实施 main@59f1225d439e15cb912b13e959f453e54044d109 + feat/bug-repair-session；最终未提交身份见本机 chat-scratch/f653ebe6031d929d0fa28d15e32aac18/ones-repair-source-identity.json；历史证据身份仅适用于对应章节"
 evidence: ["EV-PLUGIN-002: 本会话定向 runner 结果", "EV-PLUGIN-003: Orca plugin validate/check 结果", "EV-PLUGIN-004: Orca dev load/open/status 与真实登录现场", "EV-ONES-006: ones-api-integration.md §8.1；非插件运行证据"]
 ---
@@ -661,3 +661,34 @@ ORCA_PLUGIN_TEST_ROOT="$PWD/plugin" node --import /Applications/Orca.app/Content
 - 浏览器定向旅程 2/2（headless Chrome for Testing + 生产 HTML/虚构 Worker，pageErrors 均为空）：`repair-flow.browser.mjs` ONES_JOURNEY=repair 单次确认启动、必填字段、防重复启动；`repair-restart.browser.mjs` unknown 人工确认、重新执行 Agent 下拉、运行阻断、unknown 结果不重发。`html-worker` fixture 与 restart 旅程桩补齐 `repair.agents`；表单「开始修复」按钮初始禁用，清单就绪后启用，消除清单异步加载竞态。
 - 视觉：实际打开 [360px 开始修复确认](</Users/choshim/Library/Application Support/orca/chat-scratch/repair-agent-selection/repair-business-confirm.png>) 与 [460px 深色重新执行确认](</Users/choshim/Library/Application Support/orca/chat-scratch/repair-agent-selection/restart-confirm-dark-460.png>)：两处「修复 Agent」/「重新执行的 Agent」下拉按清单渲染并默认选中 Codex，字段、提示与按钮完整，无遮挡或横向溢出。来源为生产 HTML + 虚构 Worker 的隔离 Chrome 预览，不是正式插件或真实 ONES；chat-scratch 临时目录可能清理。
 - 边界与残余风险：`agent installed` 晚于 manifest 声明的最低宿主 1.4.254，旧宿主走 LEGACY_AGENTS 回退（已覆盖测试，但仅在 1.4.290 实测）；`agent launch` 省略 `--surface` 的宿主行为与 `receipt.reason` 枚举按官方 CLI 行为核实，未在本机做真实终端降级启动对照；`claude-agent-teams`/`reasonix` 是否可开聊天仅静态 grep app.asar 佐证（其不在 NATIVE_CHAT_AGENTS），未实测。真实 ONES 项目启动修复、真实媒体消费 NOT_RUN 保持不变。未提交、合并或推送。
+
+## EV-PLUGIN-AUTO-001：自动修复队列只读预览
+
+历史首版证据；当前隔离与对账回归见 [EV-PLUGIN-AUTO-002](#ev-plugin-auto-002自动修复队列隔离与对账回归)。
+
+2026-12-10（Asia/Shanghai）。范围：[REQ-ONES-005](orca-plugin-plan.md#req-ones-005自动修复队列只读预览)，L2。源码：`feature/ones-auto-repair-queue` 基线 `71939a8dc416c09f0f74c3a7aa004eed40dcd3fd` 加未提交插件代码、清单和测试；变更文件 SHA-256 清单摘要 `dc9b428eddfd6525985ef94d56b289bd7fb7a79643c750866cfab1001b442684`。环境：macOS、Orca 1.4.302。
+
+| 检查 | 结果与范围 |
+| --- | --- |
+| TypeScript / `orca plugin validate` | PASS；类型检查通过，清单识别面板、暂停/继续命令和状态栏入口；安装批准仍独立。 |
+| `auto-repair-policy.test.ts`、`auto-repair.test.ts` | PASS，16/16；覆盖项目和状态筛选、存量/增量/完整对账、暂停/恢复、会话统计与不完整清单、切项目期间的迟到结果、跨身份显示隔离。 |
+| 本机 Orca CLI 只读探针 | PASS；`agent list --environment local --json` 返回未截断的本机清单，可读取 `working` 状态。 |
+| 隔离 Orca HTML 面板 | PASS；虚构数据下，单项目设置传到 fixture Worker，启用、立即检查、暂停返回预期状态。逐张打开深浅色 360/460 px 截图，卡片控件和队列表格在窄面板内可见，无卡片横向溢出。 |
+
+隔离宿主证据目录：`/Users/choshim/Library/Application Support/orca/chat-scratch/auto-repair-verify`。包括 `auto-repair-evidence.json`、`auto-repair-source.sha256` 和 `auto-repair-{light,dark}-{360,460}.png`。截图使用实际 Orca 渲染，但 Bug、账号、会话计数均为 fixture，不是正式环境数据。
+
+**未运行**：正式插件重载、真实 ONES 登录及长期轮询、生产状态栏交互、任何实际派单。未改 ONES，未启动 Agent，未创建任何 Bug 修复 Worktree；无提交、合并或推送。
+
+## EV-PLUGIN-AUTO-002：自动修复队列隔离与对账回归
+
+2026-12-10（Asia/Shanghai），[REQ-ONES-005](orca-plugin-plan.md#req-ones-005自动修复队列只读预览)，L2。源码为 `feature/ones-auto-repair-queue` 的 `71939a8dc416c09f0f74c3a7aa004eed40dcd3fd` 加未提交代码/清单/测试，变更文件 SHA-256 清单摘要 `22fa1a0ebb563adc87eb6c76ba342dac5150c6ab18db69a12fa89be0b498760a`。
+
+| 检查 | 结果 |
+| --- | --- |
+| TypeScript / 插件清单 / diff 空白检查 | PASS；Orca 1.4.302。 |
+| 队列策略、调度器及定向服务测试 | PASS，23/23。覆盖配置落盘失败和重启项目隔离、同团队换账号、撤权与退出、迟到响应、临时失败、完整分页触顶后的增量与 100 条展示上限。服务测试验证账号范围不符时不发远端请求；真实本地账本 fixture 验证记录分类、跨账号隔离、无回执缓存写入。 |
+| 隔离 Orca HTML 面板 | PASS；实际交互验证单项目选择、启用、立即检查、暂停和 fixture 撤权清空。逐张打开 360/460 px 深浅色截图；计数和不完整提示可见，窄屏卡片内无横向溢出。 |
+
+截图与 JSON 在 `/Users/choshim/Library/Application Support/orca/chat-scratch/auto-repair-hardening`：`auto-repair-{light,dark}-{360,460}.png`、`auto-repair-evidence.json`、`auto-repair-source.sha256`。截图和交互使用虚构数据与隔离宿主。
+
+**未运行**：正式插件重载、真实 ONES 登录与长期轮询、实际派单。未证实 ONES 实例提供服务端项目过滤，仍用现有只读查询并显式报告覆盖不足。未修改 ONES、创建修复 Worktree、启动 Agent 或执行 Git 交付。

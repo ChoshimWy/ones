@@ -2,14 +2,19 @@ import { HoursAcceptance } from './hours-acceptance.ts'
 import { HoursCache } from './hours-cache.ts'
 import { privateDataRoot } from './private-files.ts'
 import { join } from 'node:path'
+import { AutoRepair } from './auto-repair.ts'
 import { RepairActions } from './repair-actions.ts'
 import { StatusWorkflow } from './status-update.ts'
 import { FocusedProject } from './adapters/focused-project.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { OrcaCli } from './adapters/orca-cli.ts'
 import { RepairWorkflow } from './repair.ts'
 import { Workbench } from './service.ts'
 import { safeFailure } from './domain/model.ts'
+import type { AutoRepairStatus } from './domain/auto-repair.ts'
 import type { Answer } from './protocol.ts'
+
+let autoRepair: AutoRepair | undefined
 
 export default function activate(orca: OrcaWorkerApi): void {
   const service = new Workbench({
@@ -27,10 +32,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     try { return { ok: true, value: await action() } }
     catch (error) { return { ok: false, error: safeFailure(error) } }
   }
-  const repair = new RepairWorkflow(service, {
-    get: key => orca.storage.get(key),
-    set: (key, value) => orca.storage.set(key, value as never),
-    delete: key => orca.storage.delete(key)
+  const store = {
+    get: (key: string) => orca.storage.get(key),
+    set: (key: string, value: unknown) => orca.storage.set(key, value as never),
+    delete: (key: string) => orca.storage.delete(key)
+  }
+  const cli = new OrcaCli()
+  const repair = new RepairWorkflow(service, store, cli)
+  const statusBar = async (status: AutoRepairStatus): Promise<void> => {
+    const config = status.config
+    const text = !config?.enabled
+      ? config?.pausedReason ? '自动修复 暂停' : '自动修复 预览'
+      : `自动修复 ${status.sessionsKnown ? status.working : '—'}/${config.concurrency}`
+    const tone = config?.enabled
+      ? status.sessionsKnown && !status.atCapacity ? 'accent' : 'warning'
+      : config?.pausedReason ? 'warning' : 'neutral'
+    const tooltip = !config?.enabled
+      ? config?.pausedReason || '自动修复预览已停止；打开 ONES 工作台可重新启用。'
+      : status.sessionsKnown
+        ? `正在执行 ${status.working} 个 Agent，上限 ${config.concurrency}；只读预览。`
+        : '无法确认本机 Orca 正在执行的 Agent 数；只读预览。'
+    await orca.host.call('statusBar.update', { id: 'auto-repair', text, tone, tooltip }).catch(() => {})
+  }
+  autoRepair = new AutoRepair({
+    listContext: (team, scope) => service.repairListContext(team, undefined, scope),
+    scopeContext: team => service.repairCacheContext(team),
+    launchState: (scope, taskId) => repair.previewLaunchState(scope, taskId),
+    projects: () => cli.projects(),
+    sessions: () => cli.sessions(),
+    store,
+    onStatus: status => { void statusBar(status) }
   })
   // 2026-11-10 正式 Worker 两步状态流转及独立回读已验证；仅开放 Adapter 支持的步骤；与工时新增/描述权限独立。
   const transitions = new StatusWorkflow(detailId => service.transitionContext(detailId), undefined, true, async detailId => (await repair.result(detailId))?.report)
@@ -57,9 +88,21 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('repair.agents', input => answer(() => repairActions.agents(input)))
   orca.panels.handle('repair.start', input => answer(() => repairActions.start(input.previewId,input.confirmed)))
   orca.panels.handle('status', () => answer(() => service.status()))
-  orca.panels.handle('auth.login', (input, context) => answer(() => service.login(input, context.signal)))
+  orca.panels.handle('auto.status', input => answer(() => autoRepair!.status(input.team)))
+  orca.panels.handle('auto.tick', input => answer(() => autoRepair!.tick(input.team)))
+  orca.panels.handle('auto.configure', input => answer(() => autoRepair!.configure(input)))
+  orca.panels.handle('auto.pause', input => answer(() => autoRepair!.pause(input.reason, input.team)))
+  orca.panels.handle('auto.resume', input => answer(() => autoRepair!.resume(input.team)))
+  orca.panels.handle('auth.login', (input, context) => answer(async () => {
+    const status = await service.login(input, context.signal)
+    if (input.site === 'ones') await autoRepair?.syncAccount().catch(() => {})
+    return status
+  }))
   orca.panels.handle('auth.forget', input => answer(() => service.forgetLogin(input.site)))
-  orca.panels.handle('auth.logout', input => answer(() => service.logout(input.site)))
+  orca.panels.handle('auth.logout', input => answer(async () => {
+    if (input.site === 'ones') await autoRepair?.revokeAccess('已退出 ONES，请重新登录后启用预览。').catch(() => {})
+    return service.logout(input.site)
+  }))
   orca.panels.handle('bugs.statuses', (input, context) => answer(() => service.bugStatuses(input.team, context.signal)))
   orca.panels.handle('bugs.list', (input, context) => answer(() => service.bugs(input.team, input.after, context.signal)))
   orca.panels.handle('bugs.detail', (input, context) => answer(() => service.bugDetail(input.team, input.taskId, context.signal, input.requestId)))
@@ -83,4 +126,21 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('hours.submit', input => answer(() => service.submit(input.previewId, input.confirmed)))
   orca.panels.handle('draft.save', input => answer(() => service.saveDraft(input)))
   orca.panels.handle('draft.load', () => answer(() => service.loadDraft()))
+  orca.commands.register('onesWorkbench.autoToggle', async () => {
+    try {
+      const current = await autoRepair!.status()
+      if (!current.config) return '请先在 ONES 工作台「我的 Bug」中启用自动修复预览。'
+      const next = current.config.enabled ? await autoRepair!.pause() : await autoRepair!.resume(current.config.team)
+      void statusBar(next)
+      return next.config?.enabled ? '自动修复已继续。' : '自动修复已暂停。'
+    } catch (error) {
+      return safeFailure(error).message
+    }
+  })
+  void autoRepair.start().catch(() => {})
+}
+
+export function deactivate(): void {
+  autoRepair?.stop()
+  autoRepair = undefined
 }

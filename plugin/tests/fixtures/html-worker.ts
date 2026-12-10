@@ -72,6 +72,49 @@ export default function activate(orca: OrcaWorkerApi): void {
   let listCount = 0
   let reportMode = 'not_run'
   let projectedReport: RepairReport | undefined
+  let autoEnabled = false
+  let autoRevoked = false
+  let autoChoices = { projectId: 'all', projectName: '', concurrency: 3, intervalSeconds: 60 }
+  const autoStatus = () => ({
+    mode: 'preview',
+    config: autoRevoked ? null : {
+      schema: 1,
+      enabled: autoEnabled,
+      team: 'team',
+      ...autoChoices,
+      statuses: ['待处理', '重新打开'],
+      mode: 'preview',
+      pausedReason: autoEnabled ? '' : '已暂停',
+      updatedAt: 1794186000000
+    },
+    running: false,
+    working: 1,
+    blocked: 0,
+    waiting: 0,
+    sessionsKnown: true,
+    atCapacity: false,
+    queued: autoRevoked ? 0 : 1,
+    skipped: 0,
+    matched: autoRevoked ? 0 : 1,
+    coverage: autoRevoked ? 'unchecked' : 'incomplete',
+    reapprovalRequired: autoRevoked,
+    items: autoRevoked ? [] : [{
+      taskId: 'auto-fixture',
+      number: 88,
+      name: '虚构自动修复队列',
+      projectId: 'project',
+      projectName: '媒体验证项目',
+      status: '待处理',
+      state: 'queued',
+      reason: '',
+      discoveredAt: 1794186000000
+    }],
+    lastScanAt: autoRevoked ? null : 1794186000000,
+    lastFullScanAt: null,
+    lastError: autoRevoked ? 'ONES 已拒绝访问；已隐藏队列，请核对权限后重新启用。' : '',
+    cliAvailable: true,
+    teamMismatch: false
+  })
   const report = (): RepairReport => {
     if(projectedReport)return projectedReport
     const value: StructuredRepairReport = {reportVersion:3,reportSequence:1,rootCause:'列表还在显示旧内容。',solution:'刷新后重新读取最新内容。',impact:'影响列表和状态更新。',repair:{state:'fixed',workspace:'isolated_worktree'},validation:{status:'not_run',reason:'实体硬件尚未验收',remaining:['实体硬件验收'],evidence:['unit tests /fixture/report.json'],unitTests:{status:reportMode==='passed'?'passed':reportMode==='failed'?'failed':'not_run',passed:reportMode==='passed'?3:2,failed:reportMode==='failed'?1:0,skipped:0,notRun:reportMode==='not_run'?1:0,total:3}},delivery:{state:'uncommitted',note:'未提交、未合并、未发布'},sourceIdentity:'HEAD fixture + patch fixture'}
@@ -87,6 +130,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   const summary = () => repairComment(report() as StructuredRepairReport)
   const handlers: Record<string, (input: Record<string, unknown>) => unknown> = {
     status: () => status,
+    'auto.status': () => autoStatus(),
+    'auto.configure': input => {
+      autoChoices = {
+        projectId: String(input.projectId),
+        projectName: String(input.projectName),
+        concurrency: Number(input.concurrency),
+        intervalSeconds: Number(input.intervalSeconds)
+      }
+      autoEnabled = input.enabled === true
+      autoRevoked = false
+      return autoStatus()
+    },
+    'auto.tick': () => autoStatus(),
+    'auto.pause': () => { autoEnabled = false; return autoStatus() },
+    'auto.resume': () => { autoEnabled = true; return autoStatus() },
+    'fixture.auto-revoke': () => { autoRevoked = true; return {} },
     'fixture.content-spacing': () => {
       detail.content = bugContent('<div><p>操作步骤：</p><div><p>1. 打开实施列表。<br>2. 返回详情后再次进入。</p></div><p><br><br></p><p>&nbsp;</p><div><p>实际结果：</p><p><br></p><p>列表仍显示旧状态。</p></div><p><br><br><br></p><p>期望结果：</p><p>显示最新状态，保留原有顺序。</p></div><img data-uuid="image" alt="虚构复现截图"><div><p><br><br></p><p>截图后说明：检查状态文字。</p></div><video data-uuid="video" data-mime="video/webm" alt="虚构复现视频"></video><p><br></p><p>视频后说明：此页面仅使用虚构数据。</p>', '')
       return {}

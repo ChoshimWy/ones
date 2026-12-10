@@ -18,6 +18,22 @@
         "icon": "bug",
         "entry": "src/panel.html"
       }
+    ],
+    "commands": [
+      {
+        "id": "onesWorkbench.autoToggle",
+        "title": "ONES 自动修复：暂停/继续"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "auto-repair",
+        "text": "自动修复",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "ONES 自动修复预览",
+        "command": "onesWorkbench.autoToggle"
+      }
     ]
   },
   "capabilities": [

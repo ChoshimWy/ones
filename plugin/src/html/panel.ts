@@ -18,6 +18,7 @@ import { icon } from './icons.ts'
 import { ImplementationView } from './implementation.ts'
 import { DetailView } from './detail.ts'
 import { HoursView } from './hours.ts'
+import { AutoRepairView } from './auto-repair.ts'
 
 export class WorkbenchUI {
   status: Status | null = null
@@ -31,6 +32,7 @@ export class WorkbenchUI {
   private controller?: AbortController
   private disposed = false
   private implementation?: ImplementationView
+  private autoView?: AutoRepairView
   /// 详情往返只保留本身份的滚动位置。
   private implementationScroll = 0
   private bugScroll = 0
@@ -162,6 +164,8 @@ export class WorkbenchUI {
     this.bugHorizontalScroll = 0
     this.implementation?.dispose()
     this.implementation = undefined
+    this.autoView?.dispose()
+    this.autoView = undefined
     this.detail?.dispose()
     this.detail = undefined
     this.cancelBugs()
@@ -497,6 +501,14 @@ export class WorkbenchUI {
         value: this.project,
         label: this.projectName || '已选项目（本次尚未读取）'
       })
+    const auto = (this.autoView ??= new AutoRepairView())
+    auto.setContext({
+      team: this.status?.ones.connected ? this.team : '',
+      connected: !!this.status?.ones.connected,
+      projects: [...projects.values()].map(project => ({ id: project.value, name: project.label })),
+      projectId: this.project,
+      projectName: this.projectName
+    })
     const filtered = this.filteredBugs()
     const list = filtered
     const selectedTags = el('div', 'selected-tags')
@@ -664,6 +676,7 @@ export class WorkbenchUI {
     total.title = total.textContent ?? ''
     return el('div', 'stack bug-workspace',
       filters,
+      auto.element,
       list.length
         ? items
         : text(
