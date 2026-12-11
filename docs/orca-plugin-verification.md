@@ -7,7 +7,7 @@ owner: "Main：实施与定向验证"
 related_requirements: ["REQ-ONES-001", "REQ-ONES-002", "REQ-ONES-003", "REQ-ONES-004", "REQ-ONES-005", "REQ-ONES-006"]
 related_documents: ["IMP-ONES-PLUGIN-001: orca-plugin-plan.md", "TSD-ONES-001: ones-api-integration.md", "TSD-COHO-001: coho-attendance-api.md"]
 updated_at: "2026-12-11"
-source_identity: "本次文档基线 main@cc0cdfb8e1335e72ca2eaf894c8855010e94b801；EV-ONES-006 不属于插件执行；历史实施 main@59f1225d439e15cb912b13e959f453e54044d109 + feat/bug-repair-session；最终未提交身份见本机 chat-scratch/f653ebe6031d929d0fa28d15e32aac18/ones-repair-source-identity.json；历史证据身份仅适用于对应章节"
+source_identity: "工作台卡片流重构：feature/workbench-card-ui @ e1699cb29877ee2a98d8242bd2c5a4b01fda8132（父 0e33d76）；本次文档基线 main@cc0cdfb8e1335e72ca2eaf894c8855010e94b801；EV-ONES-006 不属于插件执行；历史实施 main@59f1225d439e15cb912b13e959f453e54044d109 + feat/bug-repair-session；最终未提交身份见本机 chat-scratch/f653ebe6031d929d0fa28d15e32aac18/ones-repair-source-identity.json；历史证据身份仅适用于对应章节"
 evidence: ["EV-PLUGIN-002: 本会话定向 runner 结果", "EV-PLUGIN-003: Orca plugin validate/check 结果", "EV-PLUGIN-004: Orca dev load/open/status 与真实登录现场", "EV-ONES-006: ones-api-integration.md §8.1；非插件运行证据"]
 ---
 
@@ -700,3 +700,13 @@ ORCA_PLUGIN_TEST_ROOT="$PWD/plugin" node --import /Applications/Orca.app/Content
 - `tsc -p plugin`、`orca plugin validate`、`git diff --check` 通过。最终定向回归 20/20：执行授权、并发、暂停、恢复、回执未知、手动流程和前台详情隔离等。派发业务链使用真实插件工作流与私有账本；HTTP、CLI 用虚构数据，不是生产联调。
 - 在隔离 Chrome 中打开生产队列组件，使用 `html-worker.ts` 虚构桥接，验证“启用预览”、选择 Agent、暂停、保存及“启用自动修复”的按钮行为。已查看 360 px 浅色与 460 px 深色截图；执行模式截图在任务 Worktree 的 `plugin/.orca/ui-check/auto-repair-execute-light-360.png`。
 - 未安装或重载正式插件，未转移真实 ONES 工单，未启动真实修复 Agent；Orca 之外的并发与远端状态变化不具备跨系统原子保证。
+
+## EV-PLUGIN-UI-004：工作台卡片流视觉重构（2026-12-11）
+
+- 源码：`feature/workbench-card-ui`，基线 `main@0e33d76`，提交 `e1699cb`。范围仅 `plugin/src/html/{panel.ts,panel.css,auto-repair.ts}` 与对应浏览器旅程；Worker、接口、写闸、状态/派发逻辑未改。
+- 视觉：顶栏收为 40px 单行（wordmark + 连接状态点）；标签栏 42px 吸顶（`position: sticky; top: 0` + 半透明底与 `backdrop-filter`）；自动修复队列移到 Bug 页首，改为四指标 + 控件 + 操作行；筛选条去掉卡片外壳；Bug 列表由五列表格改为卡片流（两行标题、语义状态点、“#编号 · 项目 · 创建者”），整卡为单一原生按钮，无嵌套交互控件；底部改三列文字栏。实施列表仍沿用紧凑表格。
+- 类型检查：复用本机 Orca checkout 的 TypeScript 7.0.2，`tsc -p plugin --noEmit` 通过。
+- HTML 定向旅程 9/9 通过（生产 HTML/CSS + `html-worker.ts` 虚构 Worker）：`ui-design`、`sticky-tabs`、`bug-pagination`、`implementation-pagination`、`list-status`、`toolbar`、`footer`、`acceptance`、`summary`；pageErrors 均为空。另以一次性驱动跑 `auto-repair-agent.browser.mjs`（该旅程在本仓库无入库驱动，`scripts/` 被 gitignore），显式执行/跟随默认/显式保存/不可用保留/预览继续/暂停保存六项通过。
+- 验证期间修复两处测试自身缺陷：`bug-pagination` 与 `implementation-pagination` 用 `page.waitForFunction(async …)` 等待 fixture 计数，异步断言返回 Promise 恒为 truthy，等于未等待；改为在 Node 侧轮询实际统计后，`bug-pagination` 连跑 5 次稳定通过（此前在基线提交上亦可偶发失败）。`sticky-tabs` 切到实施页后立即断言吸顶，与实施页首屏恢复滚动的 `requestAnimationFrame` 竞争；先等两帧再断言后通过。
+- 截图：实际打开核对 1100px 浅色 / 460px 深色桌面列表、360px 窄屏、实施页吸顶、自动修复面板浅色 360 / 深色 460。卡片浅色为浅灰白、深色为比背景略亮的深灰面板；窄屏无横向溢出。证据目录 `/tmp/ones-evidence-final`（本地临时，可能被清理），均使用虚构数据。
+- 未覆盖/残余：`evidence-contract` 与 `auth-refresh` 两个既有旅程在本 Worktree、基线 `0e33d76` 与 `main` 上均失败（`evidence-contract` 等不到“验收状态：1/1项验证已通过”；`auth-refresh` 断言 2 !== 0），与本重构无关，未在本任务修复。未加载/重载正式插件，未连真实 ONES 或启动 Agent，未 push/合并。
