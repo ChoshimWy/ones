@@ -710,3 +710,11 @@ ORCA_PLUGIN_TEST_ROOT="$PWD/plugin" node --import /Applications/Orca.app/Content
 - 验证期间修复两处测试自身缺陷：`bug-pagination` 与 `implementation-pagination` 用 `page.waitForFunction(async …)` 等待 fixture 计数，异步断言返回 Promise 恒为 truthy，等于未等待；改为在 Node 侧轮询实际统计后，`bug-pagination` 连跑 5 次稳定通过（此前在基线提交上亦可偶发失败）。`sticky-tabs` 切到实施页后立即断言吸顶，与实施页首屏恢复滚动的 `requestAnimationFrame` 竞争；先等两帧再断言后通过。
 - 截图：实际打开核对 1100px 浅色 / 460px 深色桌面列表、360px 窄屏、实施页吸顶、自动修复面板浅色 360 / 深色 460。卡片浅色为浅灰白、深色为比背景略亮的深灰面板；窄屏无横向溢出。证据目录 `/tmp/ones-evidence-final`（本地临时，可能被清理），均使用虚构数据。
 - 未覆盖/残余：`evidence-contract` 与 `auth-refresh` 两个既有旅程在本 Worktree、基线 `0e33d76` 与 `main` 上均失败（`evidence-contract` 等不到“验收状态：1/1项验证已通过”；`auth-refresh` 断言 2 !== 0），与本重构无关，未在本任务修复。未加载/重载正式插件，未连真实 ONES 或启动 Agent，未 push/合并。
+
+### EV-PLUGIN-UI-004 后续：认证恢复与验收证据
+
+- 验证对象：隔离组合工作树 `test/workbench-card-auth`（`main@d26b123` + 卡片流 `b7d3c10` + 两项旅程修正与队列面板对接），不是已集成的 main。
+- `auth-refresh`：旧的虚构 Worker 漏接队列状态和 Agent 清单，产生两个与认证无关的错误提示。补齐只读接口后，续期后可读 Bug，权限撤销时清空私有条目而 Coho 仍在线。
+- `evidence-contract`：紧凑实施列表不显示验收计数；详情与状态表单才展示权威证据。匹配时可生成预览，源码摘要不匹配时，即使填齐必填项仍不能预览。两种情况均未提交状态变更。
+- `queue-auth-recovery`：等待重新检查时可暂停，不显示运行点或队列计数；认证恢复且后台检查成功后，才显示运行状态与条目。另以调度器定向用例验证 401 后重新读取、同账号恢复与换账号撤销。
+- 三项浏览器旅程均使用生产面板和虚构数据；未加载正式插件、连接真实 ONES 或启动修复 Agent。

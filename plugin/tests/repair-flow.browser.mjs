@@ -7,6 +7,7 @@ import { installImplementationPaginationFixture, exerciseImplementationPaginatio
 import { installBugPaginationFixture, exerciseBugPagination } from './bug-pagination.browser.mjs'
 import { exerciseStickyTabs } from './sticky-tabs.browser.mjs'
 import { exerciseWorkbenchDesign } from './workbench-design.browser.mjs'
+import { installQueueAuthRecovery, exerciseQueueAuthRecovery } from './queue-auth-recovery.browser.mjs'
 import { exerciseRepairPanel } from './repair-panel.browser.mjs'
 import { exerciseStatusUpdate,exerciseStatusKeyboard } from './status-update.browser.mjs'
 
@@ -19,6 +20,7 @@ const root=resolve(fileURLToPath(new URL('..',import.meta.url)))
 const activate=(await import(pathToFileURL(join(root,'tests/fixtures/html-worker.ts')).href)).default
 const handlers=new Map()
 activate({panels:{handle:(name,callback)=>handlers.set(name,callback)}})
+if(process.env.ONES_JOURNEY==='queue-auth-recovery')installQueueAuthRecovery(handlers)
 if(['bug-pagination','ui-design','sticky-tabs'].includes(process.env.ONES_JOURNEY))installBugPaginationFixture(handlers)
 if(['implementation-pagination','sticky-tabs'].includes(process.env.ONES_JOURNEY))installImplementationPaginationFixture(handlers)
 const bundle=await build({entryPoints:[join(root,'src/html/panel.ts')],bundle:true,platform:'browser',format:'iife',write:false})
@@ -59,7 +61,11 @@ try{
     else await page.screenshot({path:join(output,name+'.png'),fullPage:!name.startsWith('sticky-tabs-')})
   }
   const api={evaluate:expression=>page.evaluate(expression),wait:async expression=>{try{return await page.waitForFunction(expression)}catch(error){console.log(JSON.stringify({waiting:expression,body:await page.locator('body').innerText(),errors}));throw error}},screenshot,press:key=>page.keyboard.press(key)}
-  if(process.env.ONES_JOURNEY==='sticky-tabs'){
+  if(process.env.ONES_JOURNEY==='queue-auth-recovery'){
+    await exerciseQueueAuthRecovery({page,screenshot})
+    assert.deepEqual(errors,[])
+    console.log('queue-auth-recovery passed')
+  }else if(process.env.ONES_JOURNEY==='sticky-tabs'){
     const evidence=await exerciseStickyTabs({page,screenshot})
     assert.deepEqual(errors,[])
     await writeFile(join(output,'sticky-tabs-evidence.json'),JSON.stringify({...evidence,pageErrors:errors},null,2))
