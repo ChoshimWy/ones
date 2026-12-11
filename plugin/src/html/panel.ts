@@ -36,7 +36,6 @@ export class WorkbenchUI {
   /// 详情往返只保留本身份的滚动位置。
   private implementationScroll = 0
   private bugScroll = 0
-  private bugHorizontalScroll = 0
   private bugObserver?: IntersectionObserver
   private detail?: DetailView
   private accounts: Record<Site, string> = { ones: '', coho: '' }
@@ -161,7 +160,6 @@ export class WorkbenchUI {
   private clearBusiness(): void {
     this.implementationScroll = 0
     this.bugScroll = 0
-    this.bugHorizontalScroll = 0
     this.implementation?.dispose()
     this.implementation = undefined
     this.autoView?.dispose()
@@ -305,10 +303,7 @@ export class WorkbenchUI {
   }
   private openDetail(task: Task, fromImplementation = false, updateStatus = false): void {
     if (fromImplementation) this.implementationScroll = window.scrollY
-    else {
-      this.bugScroll = window.scrollY
-      this.bugHorizontalScroll = this.root.querySelector('.bug-items')?.scrollLeft ?? 0
-    }
+    else this.bugScroll = window.scrollY
     this.implementation?.dispose()
     this.implementation = undefined
     this.cancelBugs()
@@ -326,7 +321,6 @@ export class WorkbenchUI {
     this.cancelBugs()
     this.bugs = []
     this.bugScroll = 0
-    this.bugHorizontalScroll = 0
     this.next = ''
     this.cursors.clear()
     this.bugLoaded = false
@@ -347,7 +341,6 @@ export class WorkbenchUI {
   private resetBugList(): void {
     this.cancelBugs()
     this.bugError = ''
-    this.bugHorizontalScroll = 0
     this.render(0)
     if (!this.filteredBugs().length) void this.loadMoreBugs()
   }
@@ -598,42 +591,34 @@ export class WorkbenchUI {
         )
       )
     }
-    const headings = ['编号', '标题', '状态', '所属项目', '创建者'].map((label) => {
-      const heading = el('th', '', label)
-      heading.scope = 'col'
-      return heading
-    })
+    // 卡片流：整张卡片是单一原生按钮，状态与元信息均在其中，不嵌套交互控件。
     const items = el('div', 'bug-items',
-      el('table', 'bug-table',
-        el('caption', 'sr-only', '我的 Bug 列表'),
-        el('thead', '', el('tr', '', ...headings)),
-        el('tbody', '', ...list.map((task) => {
-          const item = button('', () => this.openDetail(task), this.busy, 'bug-item')
-          item.setAttribute('aria-label', `查看 Bug #${task.number} ${task.name} 的详情`)
-          item.append(el('span', 'bug-item-title', task.name))
-          item.title = task.name
-          const status = el('span', 'bug-table-status', el('span', 'status-dot'), task.status.name)
-          status.dataset.status = task.status.name
-          const project = el('td', 'bug-table-project', task.project.name)
-          project.title = task.project.name
-          const record = el('tr', 'bug-table-row',
-            el('td', 'bug-table-number', `#${task.number}`),
-            el('td', 'bug-table-title', item),
-            el('td', '', status),
+      el('section', 'bug-cards', ...list.map((task) => {
+        const item = button('', () => this.openDetail(task), this.busy, 'bug-item')
+        item.setAttribute('aria-label', `查看 Bug #${task.number} ${task.name} 的详情`)
+        item.title = task.name
+        const status = el('span', 'bug-table-status', el('span', 'status-dot'), task.status.name)
+        status.dataset.status = task.status.name
+        const project = el('span', 'bug-table-project', task.project.name)
+        project.title = task.project.name
+        item.append(
+          el('span', 'bug-card-head',
+            el('span', 'bug-item-title', task.name),
+            status),
+          el('span', 'bug-card-meta',
+            el('span', 'bug-table-number', `#${task.number}`),
+            el('span', 'bug-card-sep', '·'),
             project,
-            el('td', 'bug-table-creator', task.creator?.name ?? '—'))
-          record.dataset.status = task.status.name
-          record.setAttribute('aria-disabled', String(this.busy))
-          // 单一详情入口：鼠标可点击整行，键盘使用原生按钮，避免冒泡重复打开。
-          record.addEventListener('click', (event) => {
-            if (!item.contains(event.target as Node) && !item.disabled) item.click()
-          })
-          return record
-        }))
-      ))
-    items.tabIndex = 0
+            el('span', 'bug-card-sep', '·'),
+            el('span', 'bug-table-creator', task.creator?.name ?? '—'))
+        )
+        item.dataset.status = task.status.name
+        item.setAttribute('aria-disabled', String(this.busy))
+        return item
+      }))
+    )
     items.setAttribute('role', 'region')
-    items.setAttribute('aria-label', '缺陷表格，可横向滚动查看全部列')
+    items.setAttribute('aria-label', '我的 Bug 列表')
     const projectFilter = select(
       '项目筛选',
       this.project,
@@ -674,9 +659,14 @@ export class WorkbenchUI {
     footerRefresh.prepend(icon('sync'))
     const total = el('p', 'muted list-total', `已显示 ${filtered.length} 条`)
     total.title = total.textContent ?? ''
+    const listHead = el('div', 'bug-list-head',
+      el('h2', '', '我的 Bug'),
+      el('span', 'bug-list-count', String(filtered.length)),
+      el('span', 'bug-list-sort', '最近更新'))
     return el('div', 'stack bug-workspace',
-      filters,
       auto.element,
+      filters,
+      listHead,
       list.length
         ? items
         : text(
@@ -707,7 +697,7 @@ export class WorkbenchUI {
       active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
         ? [active.selectionStart, active.selectionEnd]
         : null
-    const horizontalScroll = this.root.querySelector('.bug-workspace .bug-items')?.scrollLeft ?? this.bugHorizontalScroll
+    const horizontalScroll = this.root.querySelector('.bug-workspace .bug-items')?.scrollLeft ?? 0
     const nav = el('nav', 'workbench-tabs')
     nav.setAttribute('aria-label', '工作台功能')
     nav.setAttribute('role', 'tablist')
@@ -734,17 +724,12 @@ export class WorkbenchUI {
     this.root.classList.add('workbench')
     const connection = (site: Site, label: string) => el('span',
       'connection-badge' + (this.status?.[site].connected ? ' connected' : ''),
-      icon('shield'), label + (this.status?.[site].connected ? ' 已认证' : ' 未登录'))
+      el('span', 'conn-dot'), label + (this.status?.[site].connected ? ' 已认证' : ' 未登录'))
     this.root.replaceChildren(
       el('header', 'workbench-header',
-        el('div', 'planet-scene', el('span', 'planet'), el('span', 'orbit')),
-        el('div', 'brand-row',
-          el('div', 'brand-mark', icon('implementation')),
-          stack(
-            row(el('h1', '', 'ONES 工作台'), el('span', 'preview-badge', '开发预览')),
-            text('从问题到实施，从考勤到工时', true)
-          )
-        ),
+        el('span', 'wordmark', 'ONES 工作台'),
+        el('span', 'preview-badge', '开发预览'),
+        el('span', 'header-spacer'),
         el('div', 'row connections', connection('ones', 'ONES'), connection('coho', 'Coho'))
       ),
       nav,

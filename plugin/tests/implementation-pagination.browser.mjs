@@ -62,7 +62,12 @@ export async function exerciseImplementationPagination({ page, screenshot }) {
   await screenshot('implementation-continuous-empty', 'light', 360)
   await config({ count: 25, holdSync: true })
   await page.getByRole('button', { name: '刷新执行记录', exact: true }).click()
-  await page.waitForFunction(async () => (await orca.host.call('plugin.request', { name: 'fixture.implementationPaginationStats' })).output.value.pending === 1)
+  // waitForFunction 的 async 断言恒为 truthy；改为在 Node 侧轮询等待挂起同步。
+  for (let attempt = 0; ; attempt++) {
+    if ((await call('fixture.implementationPaginationStats')).pending === 1) break
+    if (attempt >= 100) throw Error('Held sync was not requested')
+    await page.waitForTimeout(50)
+  }
   await page.getByRole('tab', { name: '登录', exact: true }).click()
   await call('fixture.implementationPaginationRelease')
   assert.equal(await page.locator('.implementation-table').count(), 0)

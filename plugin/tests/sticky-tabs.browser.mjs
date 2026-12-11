@@ -30,7 +30,8 @@ export async function exerciseStickyTabs({ page, screenshot }) {
     await page.setViewportSize({ width, height: 1100 })
     await scroll(0)
     const initial = await bounds()
-    assert.ok(initial.top > 100)
+    assert.ok(initial.top > 0, 'Tabs sit below the compact header in normal flow')
+    assert.ok(initial.headerBottom <= initial.top + 1)
     assert.equal(initial.clipped, false)
     for (const y of [400, 850, 500]) {
       await scroll(y)
@@ -51,13 +52,15 @@ export async function exerciseStickyTabs({ page, screenshot }) {
   assert.ok(Math.abs((await bounds()).top) < 1)
   await page.getByRole('tab', { name: '实施', exact: true }).click()
   await page.waitForFunction(() => document.querySelectorAll('.implementation-table tbody tr').length === 25)
+  // 等实施页首屏的滚动恢复帧结束，再验证吸顶，避免与恢复滚动竞争。
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   await scroll(600)
   assert.ok(Math.abs((await bounds()).top) < 1)
   await screenshot('sticky-tabs-implementation-dark-460', 'dark', 460)
   // 吸顶状态下切页，不被长列表截获点击；短内容不会悬浮品牌区。
   await page.getByRole('tab', { name: '登录', exact: true }).click()
   await scroll(0)
-  assert.ok((await bounds()).top > 100)
+  assert.ok((await bounds()).top > 0)
   assert.equal(await page.getByRole('tab', { name: '登录', exact: true }).getAttribute('aria-selected'), 'true')
   assert.equal(await page.locator('.implementation-table').count(), 0)
   return { environment: 'Chrome preview; fictional Worker; no live ONES writes', cases,

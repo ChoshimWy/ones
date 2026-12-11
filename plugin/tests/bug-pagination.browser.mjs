@@ -35,7 +35,8 @@ export function installBugPaginationFixture(handlers) {
       page.fail = false
       return { ok: false, error: { code: 'fixture', message: '虚构分页读取失败' } }
     }
-    return ok({ items: page.items, nextCursor: 'next' in page ? page.next : index + 1 < pages.length ? `p${index + 1}` : null })
+    const nextCursor = 'next' in page ? page.next : index + 1 < pages.length ? `p${index + 1}` : null
+    return ok({ items: page.items, nextCursor })
   })
   const originalStatus = handlers.get('status')
   let account = ''
@@ -80,8 +81,8 @@ export async function exerciseBugPagination({ page, screenshot }) {
   assert.equal(await page.getByRole('button', { name: /上一页|下一页/ }).count(), 0)
   assert.deepEqual((await call('fixture.paginationStats')).reads, [0])
   await bottom(); await at(50)
-  assert.match(await rows.first().innerText(), /缺陷 1$/)
-  assert.match(await rows.last().innerText(), /缺陷 50$/)
+  assert.match(await rows.first().locator('.bug-item-title').innerText(), /^虚构分页缺陷 1$/)
+  assert.match(await rows.last().locator('.bug-item-title').innerText(), /^虚构分页缺陷 50$/)
   await bottom(); await at(53)
   assert.equal(await page.getByText('已全部加载', { exact: true }).count(), 1)
   await screenshot('bugs-continuous-light', 'light', 1100)
@@ -119,7 +120,12 @@ export async function exerciseBugPagination({ page, screenshot }) {
     assert.equal(await page.getByText('已全部加载', { exact: true }).count(), 0)
   }
   await config([{ items: tasks(25) }, { items: tasks(2, 26), hold: true }]); await bottom()
-  await page.waitForFunction(async () => (await orca.host.call('plugin.request', { name: 'fixture.paginationStats' })).output.value.held === 1)
+  // waitForFunction 的 async 断言返回 Promise（恒为 truthy），改为在 Node 侧轮询实际统计。
+  for (let attempt = 0; ; attempt++) {
+    if ((await call('fixture.paginationStats')).held === 1) break
+    if (attempt >= 100) throw Error('Fixture page was not requested')
+    await page.waitForTimeout(50)
+  }
   assert.equal(await page.locator('.refresh-bugs').getAttribute('aria-busy'), 'true')
   await page.getByRole('tab', { name: '登录', exact: true }).click()
   await call('fixture.paginationRelease')
@@ -128,7 +134,7 @@ export async function exerciseBugPagination({ page, screenshot }) {
   await page.getByText('新的虚构账号', { exact: true }).waitFor()
   await call('fixture.pagination', { pages: [{ items: tasks(2, 201) }] })
   await page.getByRole('tab', { name: '我的 Bug', exact: true }).click(); await at(2)
-  assert.match(await rows.first().innerText(), /201/)
+  assert.match(await rows.first().innerText(), /#201/)
   assert.equal(await page.getByText('记录核对', { exact: true }).count(), 0)
   return { checks: ['25 → 50 → 53 rows, no UI pagination or total cap', 'scroll appends without duplicate reads', 'detail return preserves cache and scroll', 'failure preserves rows and requires explicit retry', 'empty and unmatched batches continue; filters apply to all cached rows', 'duplicate/cyclic pages remain incomplete', 'navigation/account changes reject late replies', 'record reconciliation tab removed'], environment: 'Chrome preview + fictional Worker; no live ONES writes' }
 }

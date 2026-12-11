@@ -50,6 +50,9 @@ try{
   await page.locator('button.bug-item').first().waitFor()
   const screenshot=async(name,mode,width)=>{
     await page.setViewportSize({width,height:1100});await theme(mode==='dark')
+    // 主题切换后等待卡片颜色过渡结束，避免证据截到中间态。
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    await page.waitForTimeout(220)
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)
     const title=name.startsWith('content-spacing')?'Bug 正文':name.startsWith('repair-business')?'开始修复并更新状态':name.startsWith('repair-detail')?'修复进度':(name==='completion-business-preview'||name.startsWith('summary-layout'))?'确认一次完成状态更新':name.startsWith('completion-')?'更新为已修复':null
     if(title)await page.getByRole('heading',{name:title,exact:true}).locator('..').screenshot({path:join(output,name+'.png')})

@@ -7,7 +7,7 @@ import {
 } from '../domain/auto-repair.ts'
 import type { InstalledAgents } from '../adapters/orca-cli.ts'
 import type { Option } from '../domain/model.ts'
-import { button, el, message, notice, request, row, select, text } from './dom.ts'
+import { button, el, message, notice, request, select } from './dom.ts'
 
 export type AutoRepairContext = {
   team: string
@@ -228,21 +228,19 @@ export class AutoRepairView {
     const teamReady = !!this.context.team && this.context.connected
     const working = data?.sessionsKnown ? data.working : '—'
     const limit = config?.concurrency ?? this.local.concurrency
-    const metrics = el('div', 'auto-repair-metrics',
-      el('span', 'auto-repair-metric', '当前执行 ', el('strong', '', `${working} / ${limit}`)),
-      data && (data.blocked > 0 || data.waiting > 0)
-        ? el('span', 'auto-repair-metric', `阻塞 ${data.blocked} · 等待 ${data.waiting}`)
-        : null,
-      el('span', 'auto-repair-metric', data?.coverage === 'reconciled'
-        ? `已匹配 ${data.matched} · 展示 ${data.items.length}`
-        : data?.coverage === 'incomplete' || (data?.coverage === 'stale' && data.lastScanAt)
-          ? `已发现 ${data.matched} · 展示 ${data.items.length}`
-          : '尚无已核对队列'),
-      data?.items.length ? el('span', 'auto-repair-metric', `排队 ${data.queued} · 跳过 ${data.skipped}`) : null,
-      el('span', 'auto-repair-metric', data?.lastScanAt
-        ? `上次检查 ${new Date(data.lastScanAt).toLocaleTimeString()}`
-        : '尚未检查')
-    )
+    const stat = (value: string, label: string, dim = false) =>
+      el('div', dim ? 'auto-repair-metric is-dim' : 'auto-repair-metric',
+        el('strong', '', value), el('span', '', label))
+    // 四项固定指标；缺数据时保留占位，不用 0 冒充已知。
+    const stats = el('div', 'auto-repair-stats',
+      stat(`${working} / ${limit}`, '执行中'),
+      stat(data && !data.accessWait ? String(data.queued) : '—', '排队'),
+      stat(data && !data.accessWait ? String(data.skipped) : '—', '已跳过'),
+      stat(!data?.accessWait && (data?.coverage === 'reconciled' || data?.coverage === 'incomplete' || data?.coverage === 'stale')
+        ? String(data.matched) : '—', '已匹配', true))
+    const queueNote = data && (data.blocked > 0 || data.waiting > 0)
+      ? el('p', 'auto-repair-note', `阻塞 ${data.blocked} · 等待 ${data.waiting}${data.coverage === 'reconciled' ? ` · 展示 ${data.items.length}` : ''}`)
+      : null
     const badge = el('span', 'auto-repair-badge', data?.accessWait
       ? data.accessWait === 'login' ? '等待 ONES 登录' : '等待重新检查'
       : enabled ? (config.mode === 'execute' ? '自动修复运行中' : '预览运行中')
@@ -296,22 +294,22 @@ export class AutoRepairView {
       this.busy || !teamReady
     )
     const controls = el('div', 'auto-repair-controls', projectField, agentField, concurrencyField, intervalField)
-    const actions = row(
+    const actions = el('div', 'auto-repair-actions',
       !data?.accessWait && (!enabled || config?.mode !== 'execute')
-        ? button('启用自动修复', () => this.configure(true, 'execute'), this.busy || !teamReady || this.agentsFailed || missingAgent || (!agentId && !preferred))
+        ? button('启用自动修复', () => this.configure(true, 'execute'), this.busy || !teamReady || this.agentsFailed || missingAgent || (!agentId && !preferred), 'is-primary')
         : null,
       enabled || data?.canPause
-        ? button('暂停自动修复', () => this.pause(), this.busy)
-        : button('启用预览', () => this.configure(true, 'preview'), this.busy || !teamReady),
+        ? button('暂停自动修复', () => this.pause(), this.busy, 'is-primary')
+        : button('启用预览', () => this.configure(true, 'preview'), this.busy || !teamReady, 'is-ghost'),
       config && this.dirty
-        ? button(enabled && config.mode === 'execute' ? '应用并按新设置派发' : '应用设置', () => this.configure(enabled), this.busy || !teamReady)
+        ? button(enabled && config.mode === 'execute' ? '应用并按新设置派发' : '应用设置', () => this.configure(enabled), this.busy || !teamReady, 'is-ghost')
         : null,
-      data?.pauseUnsaved ? button('重试保存暂停状态', () => this.pause(), this.busy) : null,
+      data?.pauseUnsaved ? button('重试保存暂停状态', () => this.pause(), this.busy, 'is-ghost') : null,
       !enabled && data?.capacityHold
         ? button('已核对上次会话，释放占用', () => this.run(signal => request<AutoRepairStatus>('auto.acknowledgeCapacity',
-          { team: this.context.team, token: data.capacityHold }, signal)), this.busy || !teamReady)
+          { team: this.context.team, token: data.capacityHold }, signal)), this.busy || !teamReady, 'is-ghost')
         : null,
-      button('立即检查', () => this.scan(), this.busy || !teamReady || !(enabled || data?.canPause))
+      button('立即检查', () => this.scan(), this.busy || !teamReady || !(enabled || data?.canPause), 'is-ghost')
     )
     const messages = [
       !teamReady && !data?.accessWait ? notice('请先登录 ONES 并选择团队。') : null,
@@ -333,10 +331,16 @@ export class AutoRepairView {
     this.element.replaceChildren(
       el('div', 'auto-repair-head',
         el('h2', '', '自动修复队列'),
+        el('span', 'header-spacer'),
+        el('span', 'auto-repair-state',
+          el('span', 'auto-repair-dot' + (badge.dataset.state === 'running' ? ' is-running' : '')),
+          el('span', 'auto-repair-time', data?.lastScanAt
+            ? `上次检查 ${new Date(data.lastScanAt).toLocaleTimeString()}`
+            : '尚未检查')),
         badge
       ),
-      text('启用自动修复后，队列会把所选范围内的 Bug 更新为「修复中」，并将正文、评论和附件交给所选 Agent。仅查看候选请用「启用预览」。', true),
-      metrics,
+      stats,
+      ...(queueNote ? [queueNote] : []),
       controls,
       actions,
       ...messages,
