@@ -53,14 +53,20 @@ export function transitionIntent(snapshot: TransitionSnapshot, input: Transition
 }
 /// 实例限定的状态 Adapter；所有请求复用 Worker Vault Bearer，不接触浏览器存储。
 export class OnesTransitions {
-  /// 认证身份由调用方捕获，网络无自动重试。
-  constructor(private transport: Transport, private session: OnesSession, private team: string) {}
+  /// 调用方可为预检读取附加会话校验；写入和回读仍是单次操作。
+  constructor(private transport: Transport, private session: OnesSession, private team: string,
+    private readSnapshot: <T>(action: () => Promise<T>) => Promise<T> = action => action()) {}
   /// 固定团队路径，所有动态标识先校验。
   private get base(): string { return `/project/api/project/team/${id(this.team)}` }
   /// 只读请求统一携带当前认证。
   private get(path: string): Promise<Record<string, unknown>> { return this.transport.json(path, { headers: { Authorization: `Bearer ${this.session.token}` } }) }
   /// 以 task 允许步骤、project stamps、scope 和字段目录交集建立完整配置。
   async snapshot(task: Task): Promise<TransitionSnapshot> {
+    return this.readSnapshot(() => this.fetchSnapshot(task))
+  }
+
+  /// 获取流转预检元数据，不发送状态变化。
+  private async fetchSnapshot(task: Task): Promise<TransitionSnapshot> {
     // 1. 获取权威详情与只读元数据；stamps POST 是读取，不是业务写入。
     const info = await this.get(`${this.base}/task/${id(task.id)}/info`)
     requireThat(info.uuid === task.id && info.project_uuid === task.project.id && info.issue_type_uuid === task.issueType.id && info.status_uuid === task.status.id, 'stale', 'Bug 身份或状态已变化，请刷新详情。')

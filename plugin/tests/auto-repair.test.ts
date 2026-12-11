@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { RepairWorkflow } from '../src/repair.ts'
 import { AutoRepair, AUTO_REPAIR_CONFIG_KEY, type AutoRepairDependencies, type PreviewLaunchState } from '../src/auto-repair.ts'
 import { OrcaCli } from '../src/adapters/orca-cli.ts'
+import { AutoRepairAccessError } from '../src/domain/auto-repair.ts'
 import { AppError, type Option, type Task, type TaskPage } from '../src/domain/model.ts'
 
 const task = (id: string, number: number, project: Option, status = '待处理'): Task => ({
@@ -253,7 +254,7 @@ test('auto repair: pausing stops scanning and resuming scans again', async () =>
   try {
     await enable(scheduler)
     const afterEnable = harnessed.listCalls()
-    const paused = await scheduler.pause()
+    const paused = await scheduler.pause(undefined, 'team')
     assert.equal(paused.config?.enabled, false)
     assert.equal(paused.config?.pausedReason, '已暂停')
     await scheduler.tick('team')
@@ -264,13 +265,13 @@ test('auto repair: pausing stops scanning and resuming scans again', async () =>
   } finally { scheduler.stop() }
 })
 
-test('auto repair: ONES identity failure pauses the whole queue', async () => {
-  const { scheduler } = harness([{ items: [], nextCursor: null }], { listError: new AppError('auth', '登录已过期。') })
+test('auto repair: confirmed ONES identity mismatch revokes the whole queue', async () => {
+  const { scheduler } = harness([{ items: [], nextCursor: null }], { listError: new AutoRepairAccessError('identity', 'identity') })
   try {
     const status = await enable(scheduler)
     assert.equal(status.config, null)
     assert.equal(status.reapprovalRequired, true)
-    assert.match(status.lastError, /登录或身份/)
+    assert.match(status.lastError, /账号已变化/)
   } finally { scheduler.stop() }
 })
 
@@ -417,7 +418,7 @@ test('auto repair: a temporary failure keeps a stale snapshot; permission revoca
     const transient = await scheduler.tick('team')
     assert.equal(transient.coverage, 'stale')
     assert.equal(transient.queued, 1)
-    options.listError = new AppError('forbidden', 'fixture: forbidden')
+    options.listError = new AutoRepairAccessError('team-list', 'forbidden')
     const denied = await scheduler.tick('team')
     assert.equal(denied.reapprovalRequired, true)
     assert.deepEqual(denied.items, [])

@@ -26,7 +26,7 @@ async function fixture(t: TestContext) {
   const edges = [{ uuid: 'confirm', source: 'pending', target: 'confirmed' }, { uuid: 'repair', source: 'confirmed', target: 'repairing' }]
   const state = {
     stage: 'pending' as keyof typeof statuses, version: 1, assigned: true, required: false, defaultValue: '', canceled: false,
-    cancelAfterFirstWrite: false, needsComment: false, launchLost: false, unassignedAtReadback: false, writes: [] as string[],
+    cancelAfterFirstWrite: false, needsComment: false, launchLost: false, statusWriteLost: false, unassignedAtReadback: false, writes: [] as string[],
     gates: [] as string[], run: [] as string[][], fieldValues: [] as unknown[]
   }
   const workflow = () => edges.map(edge => ({
@@ -82,6 +82,7 @@ async function fixture(t: TestContext) {
         state.version++
         state.fieldValues = body.field_values
         if (state.cancelAfterFirstWrite && state.writes.length === 1) state.canceled = true
+        if (state.statusWriteLost) return new Response(null, { status: 503 })
         return Response.json({})
       }
       throw Error('Unexpected path: ' + path)
@@ -190,4 +191,18 @@ test('最终容量不足保留状态、不启动；CLI 回执未知保留启动�
   const launches = g.state.run.filter(args => args[1] === 'launch')
   assert.equal(launches.length, 1)
   assert.equal(launches[0]![launches[0]!.indexOf('--agent') + 1], 'other')
+})
+
+test('状态写入回执未知时，重新读取 Bug 不会重放状态或启动 Agent', async t => {
+  const f = await fixture(t)
+  f.state.statusWriteLost = true
+  await assert.rejects(f.dispatch(), /结果待核实/)
+  assert.equal((await f.journal.read(f.input.scope, 'bug'))?.state, 'unknown')
+  assert.equal(await f.repair.previewLaunchState(f.input.scope, 'bug'), 'failed')
+  const current = await f.service.bugDetail('team', 'bug')
+  assert.equal(current.task.status.name, '确认')
+  f.state.statusWriteLost = false
+  await assert.rejects(f.dispatch(), /候选|待核实|已有执行记录/)
+  assert.deepEqual(f.state.writes, ['confirm'])
+  assert.equal(f.state.run.some(args => args[1] === 'launch'), false)
 })

@@ -64,6 +64,8 @@ export type AutoRepairStatus = {
   coverage: 'unchecked' | 'reconciled' | 'incomplete' | 'stale'
   pauseUnsaved?: boolean
   capacityHold?: string
+  accessWait?: 'login' | 'retry'
+  canPause?: boolean
   reapprovalRequired: boolean
   items: AutoRepairItem[]
   lastScanAt: number | null
@@ -187,12 +189,26 @@ export function sessionCounts(sessions: readonly { state: AgentSessionState }[])
   }
 }
 
-export function autoRepairPauseReason(error: unknown): string | null {
-  if (!(error instanceof AppError)) return null
-  if (error.code === 'forbidden') return 'ONES 已拒绝访问；已隐藏队列，请核对权限后重新启用。'
-  if (error.code === 'auth' || error.code === 'stale' || error.code === 'identity')
-    return 'ONES 登录或身份已变化，请重新登录后继续。'
-  return null
+/// 只有账号、团队与列表入口的错误能证明队列授权失效，单个 Bug 的错误不能。
+export type AutoRepairAccessStage = 'scope' | 'identity' | 'team-list' | 'lease' | 'bug'
+
+/// 关联失败阶段与内部错误码；不携带原始响应、账号或 Bug 内容。
+export class AutoRepairAccessError extends AppError {
+  constructor(readonly stage: AutoRepairAccessStage, code: string) {
+    const revoked = ((stage === 'scope' || stage === 'identity') && code === 'identity') ||
+      ((stage === 'identity' || stage === 'team-list') && code === 'forbidden')
+    super(code, revoked ? (code === 'forbidden' ? 'ONES 已拒绝团队读取；请核对权限后重新启用。' : 'ONES 账号已变化或不再能访问原团队，需重新启用。')
+      : stage === 'scope' && (code === 'auth' || code === 'auto_login')
+        ? '等待 ONES 登录，未派单。登录后将重新核对原账号与团队。'
+        : '本轮未能完成 ONES 核对，未继续派单；下次检查将重新读取。')
+    this.revoked = revoked
+  }
+
+  readonly revoked: boolean
+
+  get wait(): 'login' | 'retry' {
+    return this.stage === 'scope' && (this.code === 'auth' || this.code === 'auto_login') ? 'login' : 'retry'
+  }
 }
 
 /// 面板与 Worker 共用的项目选项；不去重、不猜测名称。

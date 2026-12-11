@@ -98,17 +98,10 @@ export class AutoRepairView {
 
   private async load(): Promise<void> {
     if (this.disposed || this.busy) return
-    if (!this.context.team) {
-      this.data = undefined
-      this.failed = false
-      this.status = '请先登录 ONES 并选择团队。'
-      this.render()
-      return
-    }
     this.busy = true
     const generation = ++this.generation
     try {
-      const data = await request<AutoRepairStatus>('auto.status', { team: this.context.team }, this.controller.signal)
+      const data = await request<AutoRepairStatus>('auto.status', { team: this.context.team || undefined }, this.controller.signal)
       if (this.disposed || generation !== this.generation) return
       this.busy = false
       this.accept(data)
@@ -200,7 +193,7 @@ export class AutoRepairView {
   }
 
   private pause(): void {
-    void this.run(signal => request<AutoRepairStatus>('auto.pause', { team: this.context.team, reason: '手动暂停' }, signal))
+    void this.run(signal => request<AutoRepairStatus>('auto.pause', { team: this.context.team || undefined, reason: '手动暂停' }, signal))
   }
 
   private scan(): void {
@@ -250,9 +243,12 @@ export class AutoRepairView {
         ? `上次检查 ${new Date(data.lastScanAt).toLocaleTimeString()}`
         : '尚未检查')
     )
-    const badge = el('span', 'auto-repair-badge', enabled ? (config.mode === 'execute' ? '自动修复运行中' : '预览运行中')
-      : data?.reapprovalRequired ? '需重新启用' : config?.pausedReason ? '已暂停' : '未启用')
-    badge.dataset.state = enabled ? 'running' : (config?.pausedReason || data?.reapprovalRequired) ? 'paused' : 'idle'
+    const badge = el('span', 'auto-repair-badge', data?.accessWait
+      ? data.accessWait === 'login' ? '等待 ONES 登录' : '等待重新检查'
+      : enabled ? (config.mode === 'execute' ? '自动修复运行中' : '预览运行中')
+      : data?.reapprovalRequired ? '需重新启用' : config?.pausedReason ? '已暂停' : data?.canPause ? '等待重新检查' : '未启用')
+    badge.dataset.state = enabled && !data?.accessWait ? 'running'
+      : (data?.accessWait || config?.pausedReason || data?.reapprovalRequired || data?.canPause) ? 'paused' : 'idle'
     const projectField = select(
       '自动修复项目',
       this.local.projectId,
@@ -301,10 +297,10 @@ export class AutoRepairView {
     )
     const controls = el('div', 'auto-repair-controls', projectField, agentField, concurrencyField, intervalField)
     const actions = row(
-      !enabled || config?.mode !== 'execute'
+      !data?.accessWait && (!enabled || config?.mode !== 'execute')
         ? button('启用自动修复', () => this.configure(true, 'execute'), this.busy || !teamReady || this.agentsFailed || missingAgent || (!agentId && !preferred))
         : null,
-      enabled
+      enabled || data?.canPause
         ? button('暂停自动修复', () => this.pause(), this.busy)
         : button('启用预览', () => this.configure(true, 'preview'), this.busy || !teamReady),
       config && this.dirty
@@ -315,10 +311,10 @@ export class AutoRepairView {
         ? button('已核对上次会话，释放占用', () => this.run(signal => request<AutoRepairStatus>('auto.acknowledgeCapacity',
           { team: this.context.team, token: data.capacityHold }, signal)), this.busy || !teamReady)
         : null,
-      button('立即检查', () => this.scan(), this.busy || !teamReady || !enabled)
+      button('立即检查', () => this.scan(), this.busy || !teamReady || !(enabled || data?.canPause))
     )
     const messages = [
-      !teamReady ? notice('请先登录 ONES 并选择团队。') : null,
+      !teamReady && !data?.accessWait ? notice('请先登录 ONES 并选择团队。') : null,
       this.agentsFailed ? notice('无法读取本机 Orca 的 Agent 清单；已保留选择，不影响预览。', true) : null,
       missingAgent && this.agentInventory ? notice(`已选 Agent「${agentId}」不可用，请重新选择。仍会收集 Bug，不会改用其他 Agent。`, true) : null,
       this.agentInventory?.note && !missingAgent ? notice(this.agentInventory.note) : null,
@@ -328,7 +324,7 @@ export class AutoRepairView {
       data?.atCapacity ? notice('当前已满载；继续收集 Bug，暂不派发。') : null,
       data?.teamMismatch ? notice('自动修复正为另一个团队运行；在此启用会改用当前团队。') : null,
       data?.coverage === 'incomplete' ? notice('扫描不完整；待核对的 Bug 不计入已发现数。') : null,
-      data?.coverage === 'stale' ? notice(data.lastScanAt ? '本轮扫描失败，下方为上次快照。' : '本轮扫描失败，尚无队列。', true) : null,
+      data?.coverage === 'stale' && !data.accessWait ? notice(data.lastScanAt ? '本轮扫描失败，下方为上次快照。' : '本轮扫描失败，尚无队列。', true) : null,
       data?.lastError ? notice(data.lastError, true) : null,
       config?.pausedReason ? notice(config.pausedReason, true) : null,
       data && !data.sessionsKnown ? notice('未能读取 Orca 会话，无法统计当前执行数。', true) : null,

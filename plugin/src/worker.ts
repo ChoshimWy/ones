@@ -47,13 +47,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   const statusBar = async (status: AutoRepairStatus): Promise<void> => {
     const config = status.config
     const preview = config?.mode !== 'execute'
-    const text = !config?.enabled
+    const text = status.accessWait
+      ? status.accessWait === 'login' ? '自动修复 等待登录' : '自动修复 等待复查'
+      : !config?.enabled
       ? config?.pausedReason ? '自动修复 暂停' : '自动修复 未启用'
       : `${preview ? '队列预览' : '自动修复'} ${status.sessionsKnown ? status.working : '—'}/${config.concurrency}`
-    const tone = config?.enabled
+    const tone = status.accessWait ? 'warning' : config?.enabled
       ? status.sessionsKnown && !status.atCapacity ? 'accent' : 'warning'
       : config?.pausedReason ? 'warning' : 'neutral'
-    const tooltip = !config?.enabled
+    const tooltip = status.accessWait ? status.lastError : !config?.enabled
       ? config?.pausedReason || '自动修复队列未启用；打开 ONES 工作台设置。'
       : status.sessionsKnown
         ? `正在执行 ${status.working} 个 Agent，上限 ${config.concurrency}；${preview ? '只读预览' : status.atCapacity ? '暂不派发' : '自动派发已启用'}。`
@@ -63,13 +65,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   autoRepair = new AutoRepair({
     dispatch: input => dispatchAutoRepair(service, repairActions, input),
     listContext: (team, scope) => service.repairListContext(team, undefined, scope),
-    scopeContext: (team, signal) => service.repairCacheContext(team, signal),
+    scopeContext: (team, signal, local) => service.autoRepairScopeContext(team, signal, local),
     launchState: (scope, taskId) => repair.previewLaunchState(scope, taskId),
     projects: () => queueCli.projects(),
     installedAgents: () => queueCli.installedAgents(),
     sessions: () => cli.sessions(),
     store,
-    onStatus: status => { void statusBar(status) }
+    onStatus: status => { void statusBar(status) },
+    onAccessFailure: (stage, code) => { console.warn('[auto-repair] ONES access', { stage, code }) }
   })
   orca.panels.handle('bugs.businessOptions', input => answer(() => transitions.businessOptions(input.detailId,'已修复')))
   orca.panels.handle('bugs.businessPreview', input => answer(() => transitions.businessPreview({...input,goal:'已修复'})))
@@ -107,8 +110,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }))
   orca.panels.handle('auth.forget', input => answer(() => service.forgetLogin(input.site)))
   orca.panels.handle('auth.logout', input => answer(async () => {
-    if (input.site === 'ones') await autoRepair?.revokeAccess('已退出 ONES，请重新登录后启用队列。').catch(() => {})
-    return service.logout(input.site)
+    const logout = service.logout(input.site)
+    const revoke = input.site === 'ones' ? autoRepair?.revokeAccess('已退出 ONES，请重新登录后启用队列。') : undefined
+    const [result] = await Promise.all([logout, revoke])
+    return result
   }))
   orca.panels.handle('bugs.statuses', (input, context) => answer(() => service.bugStatuses(input.team, context.signal)))
   orca.panels.handle('bugs.list', (input, context) => answer(() => service.bugs(input.team, input.after, context.signal)))
@@ -135,10 +140,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('draft.load', () => answer(() => service.loadDraft()))
   orca.commands.register('onesWorkbench.autoToggle', async () => {
     try {
-      const current = await autoRepair!.status()
+      const current = await autoRepair!.status(undefined, true)
       if (!current.config) return '请先在 ONES 工作台「我的 Bug」中启用自动修复队列。'
       const next = current.config.enabled ? await autoRepair!.pause() : await autoRepair!.resume(current.config.team)
-      void statusBar(next)
+      void autoRepair!.status(undefined, true).then(statusBar).catch(() => {})
       return next.config?.enabled ? (next.config.mode === 'preview' ? '队列预览已继续。' : '自动修复已继续。') : '自动修复已暂停。'
     } catch (error) {
       return safeFailure(error).message

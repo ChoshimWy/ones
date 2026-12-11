@@ -1,8 +1,8 @@
 import {
   AUTO_REPAIR_QUEUE_LIMIT,
+  AutoRepairAccessError,
   agentState,
   autoRepairItem,
-  autoRepairPauseReason,
   configureInput,
   inAutoRepairScope,
   limitAutoRepairQueue,
@@ -10,6 +10,7 @@ import {
   sessionCounts,
   type AgentSessionState,
   type AutoRepairConfig,
+  type AutoRepairAccessStage,
   type AutoRepairConfigureInput,
   type AutoRepairItem,
   type AutoRepairStatus
@@ -43,7 +44,7 @@ export type AutoDispatchInput = {
 export type AutoRepairDependencies = {
   dispatch(input: AutoDispatchInput): Promise<LaunchReceipt>
   listContext(team: string, scope: string): Promise<ListContext>
-  scopeContext(team: string, signal?: AbortSignal): Promise<ScopeContext>
+  scopeContext(team: string, signal?: AbortSignal, local?: boolean): Promise<ScopeContext>
   launchState(scope: string, taskId: string): Promise<PreviewLaunchState>
   projects(): Promise<Option[]>
   installedAgents(): Promise<InstalledAgents>
@@ -51,6 +52,7 @@ export type AutoRepairDependencies = {
   store: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> }
   now?: () => number
   onStatus?(status: AutoRepairStatus): void
+  onAccessFailure?(stage: AutoRepairAccessStage, code: string): void
 }
 
 type Authorization = { config: AutoRepairConfig; scope: string; revoked: boolean }
@@ -82,6 +84,8 @@ export class AutoRepair {
   private deferred = new Map<string, { until: number; reason: string }>()
   private lastError = ''
   private scanFailed = false
+  /// 等待会话核对不等于撤销；只在完整新读取后解除。
+  private accessWait?: AutoRepairStatus['accessWait']
   private projectsAvailable = true
   private sessionsError = ''
   private sessionsCache?: { at: number; sessions: Sessions }
@@ -124,6 +128,7 @@ export class AutoRepair {
     await this.load()
     this.schedule()
     if (this.authorization?.config.enabled) await this.tick()
+    else this.refreshStatusBar()
   }
 
   stop(): void {
@@ -202,6 +207,8 @@ export class AutoRepair {
       const next = { ...current, config: { ...current.config, enabled: false, pausedReason: paused || '已暂停', updatedAt: this.now() } }
       // 停止尚未发出的操作不依赖磁盘成功；存储失败必须告知重启风险。
       this.authorization = next
+      if (this.accessWait) this.lastError = ''
+      this.accessWait = undefined
       this.schedule()
       try { await this.deps.store.set(AUTO_REPAIR_CONFIG_KEY, next) }
       catch {
@@ -209,9 +216,8 @@ export class AutoRepair {
         throw new AppError('storage', '本次会话已暂停，但无法保存；重启 Orca 前请重试保存暂停状态。')
       }
     })
-    const status = await this.status(team)
-    this.emit(status)
-    return status
+    this.refreshStatusBar()
+    return this.status(team)
   }
 
   async resume(team?: string): Promise<AutoRepairStatus> {
@@ -219,8 +225,10 @@ export class AutoRepair {
     const current = this.authorization
     requireThat(current && !current.revoked, 'stale', '请在「我的 Bug」重新启用队列。')
     requireThat(!team || team === current.config.team, 'input', '队列配置属于另一个团队。')
-    const access = await this.checkAccess(current)
-    requireThat(access, 'stale', '登录身份或权限已变化，请在「我的 Bug」重新启用。')
+    const access = await this.checkAccess(current, false)
+    requireThat(access, 'stale', this.authorization?.revoked
+      ? '账号或权限已变化，请在「我的 Bug」重新启用。'
+      : '尚未核实 ONES 会话，请检查连接或登录后继续。')
     const next = await this.change(async () => {
       requireThat(this.isCurrent(current), 'stale', '队列配置已变化，请刷新。')
       access.check()
@@ -239,7 +247,10 @@ export class AutoRepair {
   async syncAccount(): Promise<void> {
     await this.load()
     const current = this.authorization
-    if (current && !current.revoked && !await this.checkAccess(current)) this.refreshStatusBar()
+    if (!current || current.revoked) return
+    const access = await this.checkAccess(current)
+    if (access && current.config.enabled) void this.tick(current.config.team).catch(() => {})
+    this.refreshStatusBar()
   }
 
   async revokeAccess(reason: string): Promise<void> {
@@ -255,22 +266,31 @@ export class AutoRepair {
       || (team && team !== current.config.team)) return this.status(team)
     const scan = this.scan(current).catch(async error => {
       if (!this.isCurrent(current)) return
-      const reason = autoRepairPauseReason(error)
-      if (reason) {
-        await this.revoke(reason, current)
+      if (error instanceof AutoRepairAccessError && error.revoked) {
+        await this.revokeAccessFailure(error, current)
         return
       }
+
+      const accessFailure = error instanceof AutoRepairAccessError ? error
+        : error instanceof AppError && error.code === 'auth' ? new AutoRepairAccessError('lease', error.code) : undefined
+      if (accessFailure) {
+        this.deps.onAccessFailure?.(accessFailure.stage, accessFailure.code)
+        // 不暴露旧账号快照，也不复用上轮分页；下一轮从第一页全量核对。
+        this.result = undefined
+        this.lastFullAttemptAt = undefined
+        this.accessWait = accessFailure.wait
+      }
       this.scanFailed = true
-      this.lastError = failure(error, '自动检查失败，未更新队列。')
+      this.lastError = failure(accessFailure ?? error, '自动检查失败，未更新队列。')
     })
     this.activeScan = scan
     try { await scan } finally { this.activeScan = undefined }
-    const status = await this.status(team ?? current.config.team)
-    this.emit(status)
-    return status
+    this.refreshStatusBar()
+    return this.status(team ?? current.config.team)
   }
 
-  async status(team?: string): Promise<AutoRepairStatus> {
+  /// 无团队的面板只看到可安全显示的等待/暂停状态；仅 Worker 状态栏可查看全局配置。
+  async status(team?: string, internal = false): Promise<AutoRepairStatus> {
     await this.load()
     const current = this.authorization
     const teamMismatch = !!team && !!current && team !== current.config.team
@@ -282,15 +302,19 @@ export class AutoRepair {
     if (access && visible) {
       try { access.check() } catch { visible = false }
     }
-    const snapshot = visible ? this.result : undefined
+    const snapshot = visible && !this.accessWait ? this.result : undefined
     const latest = this.authorization
-    const config = !team ? latest?.config ?? null : visible && latest === current ? current?.config ?? null : null
+    const related = !!latest && (!team || team === latest.config.team)
+    const config = internal ? latest?.config ?? null : visible && latest === current ? current?.config ?? null : null
+    const accessWait = related && latest.config.enabled ? this.accessWait : undefined
     const items = snapshot?.items ?? []
     const counts = sessionCounts(sessions ?? [])
     return {
       mode: config?.mode ?? 'preview',
       ...(visible && current && this.unsavedPause === current ? { pauseUnsaved: true } : {}),
       ...(visible && capacityHold ? { capacityHold } : {}),
+      ...(accessWait ? { accessWait } : {}),
+      ...(related && latest.config.enabled ? { canPause: true } : {}),
       config,
       running: this.activeScan !== undefined,
       ...counts,
@@ -301,12 +325,12 @@ export class AutoRepair {
       matched: snapshot?.tasks.size ?? 0,
       coverage: visible && latest === current && this.scanFailed ? 'stale'
         : !snapshot ? 'unchecked' : snapshot.incomplete ? 'incomplete' : 'reconciled',
-      reapprovalRequired: !!latest?.revoked && (!team || team === latest.config.team),
+      reapprovalRequired: related && latest.revoked,
       items,
       lastScanAt: snapshot?.lastScanAt ?? null,
       lastFullScanAt: snapshot?.lastFullScanAt ?? null,
-      lastError: latest?.revoked && (!team || team === latest.config.team)
-        ? [latest.config.pausedReason, this.lastError].filter(Boolean).join(' ') : this.lastError || this.sessionsError,
+      lastError: related && latest.revoked ? [latest.config.pausedReason, this.lastError].filter(Boolean).join(' ')
+        : accessWait || visible || internal ? this.lastError || this.sessionsError : '',
       cliAvailable: this.projectsAvailable && sessions !== null,
       teamMismatch
     }
@@ -317,7 +341,7 @@ export class AutoRepair {
   }
 
   private refreshStatusBar(): void {
-    void this.status().then(status => this.emit(status)).catch(() => {})
+    void this.status(undefined, true).then(status => this.emit(status)).catch(() => {})
   }
 
   private isCurrent(current: Authorization | undefined): boolean {
@@ -330,20 +354,29 @@ export class AutoRepair {
     this.lastFullAttemptAt = undefined
     this.lastError = ''
     this.scanFailed = false
+    this.accessWait = undefined
   }
 
-  private async checkAccess(current: Authorization): Promise<ScopeContext | null> {
+  /// 轮询只验证本地身份，不触发续期、不清除等待态。
+  private async checkAccess(current: Authorization, local = true): Promise<ScopeContext | null> {
     if (!this.isCurrent(current) || current.revoked) return null
     try {
-      const context = await this.deps.scopeContext(current.config.team)
+      const context = await this.deps.scopeContext(current.config.team, undefined, local)
       context.check()
-      requireThat(context.scope === current.scope, 'identity', '当前 ONES 账号已变化。')
+      if (context.scope !== current.scope) throw new AutoRepairAccessError('scope', 'identity')
       return this.isCurrent(current) ? context : null
     } catch (error) {
-      const reason = autoRepairPauseReason(error)
-      if (reason) await this.revoke(reason, current)
+      if (error instanceof AutoRepairAccessError && error.revoked && this.isCurrent(current)) {
+        await this.revokeAccessFailure(error, current)
+      }
       return null
     }
+  }
+
+  /// 记录阶段与内部错误码，不把原请求或账号上下文带入日志。
+  private async revokeAccessFailure(error: AutoRepairAccessError, current: Authorization): Promise<void> {
+    this.deps.onAccessFailure?.(error.stage, error.code)
+    await this.revoke(error.message, current)
   }
 
   private revoke(reason: string, expected?: Authorization): Promise<void> {
@@ -355,7 +388,7 @@ export class AutoRepair {
       this.clearResult()
       this.schedule()
       await this.deps.store.set(AUTO_REPAIR_CONFIG_KEY, next).catch(() => {
-        this.lastError = '预览已在当前会话暂停，但无法保存暂停状态。'
+        this.lastError = '本次会话已撤销队列授权，但无法保存；请在重启前核对。'
       })
     })
   }
@@ -366,9 +399,9 @@ export class AutoRepair {
     const access = await this.deps.scopeContext(config.team)
     if (!this.isCurrent(current)) return
     access.check()
-    requireThat(access.scope === scope, 'identity', '当前 ONES 账号已变化。')
+    if (access.scope !== scope) throw new AutoRepairAccessError('scope', 'identity')
     const context = await this.deps.listContext(config.team, scope)
-    requireThat(context.scope === scope, 'identity', '当前 ONES 账号已变化。')
+    if (context.scope !== scope) throw new AutoRepairAccessError('scope', 'identity')
     if (!this.isCurrent(current)) return
     let projects: Option[]
     try {
@@ -405,6 +438,7 @@ export class AutoRepair {
     }
     if (full) this.lastFullAttemptAt = now
     this.scanFailed = false
+    this.accessWait = undefined
     this.lastError = page.warning
     if (config.mode === 'execute') await this.dispatchQueued(current, context, tasks, items)
   }
@@ -460,10 +494,15 @@ export class AutoRepair {
         // 未进入 CLI 启动边界，可释放容量；按 Bug 的失败/防重记录仍由原账本负责。
         if (token && !mayHaveLaunched) await this.capacity.acknowledge(token)
         if (!this.isCurrent(current)) break
-        if (error instanceof AppError && (error.code === 'auth' || error.code === 'identity' || error.code === 'forbidden')) throw error
+        if (error instanceof AutoRepairAccessError && (error.revoked || error.stage !== 'bug' ||
+          ['auth', 'network', 'rate_limit'].includes(error.code))) throw error
+        if (error instanceof AppError && error.code === 'auth') throw error
         if (!token && error instanceof AppError && error.code === 'capacity') { this.lastError = error.message; break }
         item.state = 'skipped'
-        item.reason = failure(error, '自动修复未完成，请打开 Bug 核对。')
+        if (error instanceof AutoRepairAccessError) this.deps.onAccessFailure?.(error.stage, error.code)
+        item.reason = error instanceof AutoRepairAccessError && error.stage === 'bug'
+          ? '无法核实该 Bug 的权限、状态或内容，请打开原单核对。'
+          : failure(error, '自动修复未完成，请打开 Bug 核对。')
         if (!token) this.deferred.set(item.taskId, { until: this.now() + FULL_SCAN_INTERVAL, reason: item.reason })
         if (mayHaveLaunched) break
       } finally {

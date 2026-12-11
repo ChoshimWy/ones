@@ -1,4 +1,5 @@
 import { attendanceDayEnded } from './domain/attendance.ts'
+import { AutoRepairAccessError, type AutoRepairAccessStage } from './domain/auto-repair.ts'
 import type { HoursAcceptanceGrant } from './hours-acceptance.ts'
 import { HoursBatch, type HoursBatchRow, type HoursBatchResult } from './hours-batch.ts'
 import { recentHoursMonths, alignedHoursMonth } from './domain/hours-year.ts'
@@ -24,7 +25,7 @@ export interface Store { get(key: string): Promise<unknown>; set(key: string, va
 export interface Vault { get(key: string): Promise<string | null>; set(key: string, value: string): Promise<void>; delete(key: string): Promise<void> }
 export interface Dependencies { store: Store; vault: Vault; protection(): Promise<boolean>; fetcher?: Fetcher; writesVerified?: boolean; hoursCache?: HoursMonthStore; consumeHoursAcceptance?: (grant: HoursAcceptanceGrant) => Promise<void> }
 /// 后台派发仅持有身份和任务引用，不占用面板详情或其媒体资源。
-type AutoRepairDetail = { id: string; team: string; identity: string; scope: string; initial: Task; check(): void }
+type AutoRepairDetail = { id: string; team: string; scope: string; initial: Task; check(): void }
 type SavedLogin = { account: string; password: string; principal: string; httpAcknowledged: boolean; paused: boolean; retryAfter: number }
 type Snapshot = { input: DayInput; data: Day; identity: string; stamp: string }
 type Confirmation = { view: Preview; snapshot: Snapshot; input: PreviewInput; identity: string }
@@ -464,11 +465,69 @@ export class Workbench {
     }
     return { scope: this.scope(client), check }
   }
+
+  /// 面板状态只看当前本机会话；后台扫描、用户启用才走共享续期入口。
+  async autoRepairScopeContext(team: string, signal?: AbortSignal, local = false) {
+    return this.autoRepairAccess('scope', async () => {
+      signal?.throwIfAborted()
+      if (this.manualLogins.ones !== undefined) throw new AutoRepairAccessError('lease', 'stale')
+      if (local) await this.ensureReady()
+      else await this.ensureOnesReady()
+      const client = this.ones(team)
+      const epoch = this.epochs.ones
+      const check = () => {
+        signal?.throwIfAborted()
+        if (this.sessions.ones !== client.session || this.epochs.ones !== epoch ||
+          this.manualLogins.ones !== undefined || client.session.expiresAt <= Date.now()) {
+          throw new AutoRepairAccessError('lease', 'stale')
+        }
+      }
+      check()
+      return { client, scope: this.scope(client), check }
+    })
+  }
+
+  /// 把 ONES 读取阶段与脱敏错误关联；业务写入不从此处自动重放。
+  private async autoRepairAccess<T>(stage: AutoRepairAccessStage, action: () => Promise<T>, session?: OnesSession, check?: () => void): Promise<T> {
+    const read = async () => {
+      check?.()
+      try {
+        const result = await action()
+        check?.()
+        return result
+      } catch (error) {
+        // 旧会话的迟到错误不能撤销新会话；匹配的 401 再交给认证处理。
+        check?.()
+        throw error
+      }
+    }
+    try {
+      return await (session ? this.authenticated('ones', read, session) : read())
+    } catch (error) {
+      if (error instanceof AppError && !(error instanceof AutoRepairAccessError)) {
+        throw new AutoRepairAccessError(stage, error.code)
+      }
+      throw error
+    }
+  }
+
+  /// 扫描持有一轮的会话及游标；401 使该会话失效，下轮重建，不追加到旧队列。
   async repairListContext(team: string, signal?: AbortSignal, expectedScope?: string) {
+    if (expectedScope !== undefined) {
+      const { scope, client, check } = await this.autoRepairScopeContext(team, signal)
+      if (expectedScope !== scope) throw new AutoRepairAccessError('scope', 'identity')
+      await this.autoRepairAccess('identity', () => client.assertIdentity(signal), client.session, check)
+      const reader = await this.autoRepairAccess('team-list', () => client.repairReader(signal), client.session, check)
+      return {
+        scope, check,
+        readTask: (taskId: string) => this.autoRepairAccess('bug', () => reader.task(taskId), client.session, check),
+        readPage: (after: string) => this.autoRepairAccess('team-list', () => reader.page(after), client.session, check)
+      }
+    }
+
     await this.ensureOnesReady()
     const identity = this.identity(), client = this.ones(team)
     const scope = this.scope(client)
-    requireThat(expectedScope === undefined || expectedScope === scope, 'identity', '当前 ONES 账号已变化。')
     const check = () => {
       signal?.throwIfAborted()
       requireThat(identity === this.identity(), 'stale', '账号已变化，请重新读取执行记录。')
@@ -494,17 +553,16 @@ export class Workbench {
   }
   /// 建立一次后台详情租约；仅状态与修复工作流可引用，面板媒体仍绑定前台详情。
   async openAutoRepairDetail(team: string, scope: string, initial: Task, authorized: () => void) {
-    await this.ensureOnesReady()
+    const access = await this.autoRepairScopeContext(team)
     authorized()
-    const client = this.ones(team), identity = this.identity()
-    requireThat(this.scope(client) === scope, 'identity', '自动修复所属账号已变化。')
+    if (access.scope !== scope) throw new AutoRepairAccessError('scope', 'identity')
     requireThat(!this.autoRepairDetail, 'busy', '已有一个后台修复正在派发。')
     const detail: AutoRepairDetail = {
-      id: randomUUID(), team, identity, scope, initial,
+      id: randomUUID(), team, scope, initial,
       check: () => {
         authorized()
-        requireThat(this.autoRepairDetail === detail && identity === this.identity() && this.scope(this.ones(team)) === scope,
-          'identity', '自动修复所属账号已变化。')
+        access.check()
+        if (this.autoRepairDetail !== detail) throw new AutoRepairAccessError('lease', 'stale')
       }
     }
     this.autoRepairDetail = detail
@@ -513,24 +571,26 @@ export class Workbench {
   /// 后台每次按本人负责人范围读取，而非仅按 Bug ID 读取；验回同一项目和类型。
   private async assignedRepairTask(detail: AutoRepairDetail, client: OnesClient, signal?: AbortSignal) {
     detail.check()
-    const reader = await client.repairReader(signal)
-    const task = await reader.task(detail.initial.id)
-    detail.check()
+    const reader = await this.autoRepairAccess('team-list', () => client.repairReader(signal), client.session, detail.check)
+    const task = await this.autoRepairAccess('bug', () => reader.task(detail.initial.id), client.session, detail.check)
     requireThat(task && task.project.id === detail.initial.project.id && task.issueType.id === detail.initial.issueType.id,
       'scope', 'Bug 已不属于当前负责人、项目或缺陷类型。')
     return task
   }
   /// 状态业务上下文绑定对应前台/后台详情；关闭、暂停或切身份撤销未发送确认。
   async transitionContext(detailId: string) {
-    await this.ensureOnesReady()
     const background = this.autoRepairDetail
     if (background?.id === detailId) {
-      const client = this.ones(background.team)
+      const { client } = await this.autoRepairScopeContext(background.team)
       background.check()
-      await client.assertIdentity()
+      await this.autoRepairAccess('identity', () => client.assertIdentity(), client.session, background.check)
       const task = await this.assignedRepairTask(background, client)
-      return { scope: background.scope, task, adapter: new OnesTransitions(this.onesTransport, client.session, background.team), check: background.check }
+      const adapter = new OnesTransitions(this.onesTransport, client.session, background.team,
+        action => this.autoRepairAccess('bug', action, client.session, background.check))
+      return { scope: background.scope, task, adapter, check: background.check }
     }
+
+    await this.ensureOnesReady()
     const detail = this.currentDetail(detailId), client = this.ones(detail.team)
     await client.assertIdentity()
     const check = () => { requireThat(this.currentDetail(detailId) === detail, 'stale', '详情或身份已变化，请重新打开。') }
@@ -542,14 +602,15 @@ export class Workbench {
   }
   /// 修复准备读取最新后台任务；手动流程保留已选中的面板详情。
   async repairContext(detailId: string) {
-    await this.ensureOnesReady()
     const background = this.autoRepairDetail
     if (background?.id === detailId) {
-      const client = this.ones(background.team)
+      const { client } = await this.autoRepairScopeContext(background.team)
       background.check()
-      await client.assertIdentity()
+      await this.autoRepairAccess('identity', () => client.assertIdentity(), client.session, background.check)
       return { scope: background.scope, task: await this.assignedRepairTask(background, client) }
     }
+
+    await this.ensureOnesReady()
     const detail = this.currentDetail(detailId)
     const client = this.ones(detail.team)
     await client.assertIdentity()
@@ -558,38 +619,46 @@ export class Workbench {
   }
   /// 收集最新正文及全部媒体；后台通过负责人范围和派发授权保护每次读取。
   async collectRepair(detailId: string, signal?: AbortSignal) {
-    await this.ensureOnesReady()
     const candidate = this.autoRepairDetail
     const background = candidate?.id === detailId ? candidate : undefined
+    if (!background) await this.ensureOnesReady()
     const detail = background ? undefined : this.currentDetail(detailId)
     const team = background?.team ?? detail!.team
-    const client = this.ones(team)
+    const client = background ? (await this.autoRepairScopeContext(team, signal)).client : this.ones(team)
     const check = () => {
       signal?.throwIfAborted()
       if (background) background.check()
       else requireThat(this.currentDetail(detailId) === detail, 'stale', '详情或账号已变化，已取消启动。')
     }
+    const read = <T>(stage: AutoRepairAccessStage, action: () => Promise<T>) =>
+      background ? this.autoRepairAccess(stage, action, client.session, check) : action()
     check()
-    await client.assertIdentity(signal)
+    await read('identity', () => client.assertIdentity(signal))
     check()
     const readTask = () => background ? this.assignedRepairTask(background, client, signal) : client.task(detail!.taskId, signal)
     const task = await readTask()
     if (!background) await client.assertBug(task, signal)
     requireThat(task.project.id === (background?.initial ?? detail!.view.task).project.id, 'stale', 'Bug 项目已变化，请刷新详情。')
-    const reader = client.details(), body = await reader.content(task, signal)
-    const comments = await allPages(await reader.comments(task.id, undefined, signal), before => reader.comments(task.id, before, signal))
-    const attachments = await allPages(await reader.attachments(task.id, undefined, signal), before => reader.attachments(task.id, before, signal))
+    const reader = client.details()
+    const body = await read('bug', () => reader.content(task, signal))
+    const comments = await allPages(await read('bug', () => reader.comments(task.id, undefined, signal)),
+      before => read('bug', () => reader.comments(task.id, before, signal)))
+    const attachments = await allPages(await read('bug', () => reader.attachments(task.id, undefined, signal)),
+      before => read('bug', () => reader.attachments(task.id, before, signal)))
     check()
     const bug: CompleteBug = { task, ...body, comments, attachments }
     const media = new BugMediaStore(this.onesTransport, team, client.session.token)
     try { media.allow(mediaIds(bug)) } catch (error) { media.dispose(); throw error }
     return {
       bug,
-      read: async (resource: string, offset: number) => { check(); return media.readAttachment(media.detailId, resource, offset, signal) },
+      read: async (resource: string, offset: number) => {
+        check()
+        return read('bug', () => media.readAttachment(media.detailId, resource, offset, signal))
+      },
       validate: async () => {
-        await client.assertIdentity(signal)
+        await read('identity', () => client.assertIdentity(signal))
         const freshTask = await readTask()
-        const fresh = await reader.content(freshTask, signal)
+        const fresh = await read('bug', () => reader.content(freshTask, signal))
         check()
         requireThat(JSON.stringify(freshTask) === JSON.stringify(task) && fresh.updatedAt === body.updatedAt, 'stale', 'Bug 收集期间已更新，请刷新后重试。')
       },
