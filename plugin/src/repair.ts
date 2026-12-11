@@ -17,6 +17,13 @@ export type RepairRecord = LaunchReceipt & { surfaceNote?: string; attemptId?: s
 export type RepairListItem = { task: Task; record: RepairRecord; report?: RepairReport; reportError?: string }
 export type RepairPreparation = { id: string; mapping: MappingResult; existing: RepairRecord | null }
 type RestartPlan = { parent: RepairRecord; fingerprint: string; observation: Awaited<ReturnType<OrcaCli['sessionStatus']>> }
+/// 后台派发的授权、容量和项目/Agent 约束，由队列传入，不向面板暴露。
+export type AutomaticRepairGuard = {
+  agentId: string | null
+  check(): void
+  beforeStart(): Promise<void>
+  beforeLaunch(): Promise<void>
+}
 type Plan = { restart?: RestartPlan; detailId: string; scope: string; taskId: string; source: Option; mapping: MappingResult; projects: Option[]; expires: number }
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const extension: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'video/x-matroska': 'mkv', 'video/x-msvideo': 'avi', 'image/gif': 'gif', 'application/pdf': 'pdf' }
@@ -31,7 +38,8 @@ export class RepairWorkflow {
     private store: Store,
     private cli = new OrcaCli(),
     private root = join(privateDataRoot(), 'repairs'),
-    private evidence = new RepairEvidence()
+    private evidence = new RepairEvidence(),
+    private automaticCli = cli
   ) { this.cache = new RepairCache(root + '-cache',evidence) }
   private key(scope: string, taskId: string) { return digest([scope, taskId]) }
   private async ensureRoot() {
@@ -180,11 +188,12 @@ export class RepairWorkflow {
     context.check()
     return result
   }
-  async prepare(detailId: string): Promise<RepairPreparation> {
+  async prepare(detailId: string, automatic = false): Promise<RepairPreparation> {
     const context = await this.service.repairContext(detailId)
-    await this.ensureRoot()
+    if (!automatic) await this.ensureRoot()
     const existing = await this.existing(this.key(context.scope, context.task.id))
-    const projects = await this.cli.projects()
+    requireThat(!automatic || !existing, 'pending', '已有执行记录，不能自动重试。')
+    const projects = await (automatic ? this.automaticCli : this.cli).projects()
     const mappingKey = projectMappingKey(context.scope, context.task.project.id)
     const saved = await this.store.get(mappingKey) as ProjectMapping | null
     const mapping = resolveProjectMapping(context.task.project, projects, saved ?? undefined)
@@ -223,6 +232,34 @@ export class RepairWorkflow {
     const inventory = await this.cli.installedAgents(await this.cli.target(fresh))
     return { agents: inventory.agents, ...(inventory.note ? { note: inventory.note } : {}) }
   }
+  /// 后台总是重新解析当前映射，不允许从手动选择路径改绑或使用已移除的目录。
+  private async automaticTarget(plan: Plan, projectId: string): Promise<LocalTarget> {
+    const projects = await this.automaticCli.projects()
+    requireThat(new Set(projects.map(project => project.id)).size === projects.length, 'partial', 'Orca 项目列表不完整。')
+    const saved = await this.store.get(projectMappingKey(plan.scope, plan.source.id)) as ProjectMapping | null
+    const mapping = resolveProjectMapping(plan.source, projects, saved ?? undefined)
+    requireThat(mapping.kind === 'mapped' && mapping.project.id === projectId, 'scope', '自动修复项目映射已变化。')
+    return this.automaticCli.target(mapping.project)
+  }
+  /// 后台必须取得目标主机的真实清单，不允许手动流程的旧宿主回退。
+  private async selectAutomaticAgent(target: LocalTarget, agentId: string | null): Promise<string> {
+    const inventory = await this.automaticCli.installedAgents(target, false)
+    const selected = agentId === null ? inventory.agents.find(agent => agent.preferred)
+      : inventory.agents.find(agent => agent.id === agentId)
+    requireThat(selected, 'cli', '自动修复所选 Agent 不可用，或 Orca 未设置默认 Agent。')
+    return selected.id
+  }
+  /// 为已确认映射的后台候选绑定当前可启动的 Agent 与执行目标。
+  async automaticPreflight(preparationId: string, projectId: string, agentId: string | null) {
+    const plan = this.plans.get(preparationId)
+    requireThat(plan && plan.expires > Date.now(), 'stale', '自动修复准备已过期。')
+    const target = await this.automaticTarget(plan, projectId)
+    return { target, agent: await this.selectAutomaticAgent(target, agentId) }
+  }
+  /// 后台候选失败时释放短期计划；执行记录不随计划清除。
+  discardPreparation(preparationId: string): void {
+    this.plans.delete(preparationId)
+  }
   /// Agent 必须仍在该执行目录所在主机的可启动清单内，不按名称猜测。
   private async assertAgent(target: LocalTarget, agent: string) {
     const inventory = await this.cli.installedAgents(target)
@@ -242,7 +279,7 @@ export class RepairWorkflow {
     await this.assertAgent(target, input.agent)
     return {detailId:plan.detailId,task:context.task,scope:context.scope,target}
   }
-  async start(input: { preparationId: string; projectId: string; agent: string; confirmed: boolean }, hook?: { target: Awaited<ReturnType<OrcaCli['target']>>; targetStatus: string; beforeCollect(): Promise<void> }, restartApproval?: { basis: string; beforeCollect?: () => Promise<void> }): Promise<RepairRecord> {
+  async start(input: { preparationId: string; projectId: string; agent: string; confirmed: boolean }, hook?: { target: Awaited<ReturnType<OrcaCli['target']>>; targetStatus: string; beforeCollect(): Promise<void>; automatic?: AutomaticRepairGuard }, restartApproval?: { basis: string; beforeCollect?: () => Promise<void> }): Promise<RepairRecord> {
     requireThat(input.confirmed === true, 'confirm', '请确认开始修复并发送 Bug 内容。')
     requireThat(typeof input.agent === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(input.agent), 'input', '请选择本机 Orca 可启动的 Agent。')
     const plan = this.plans.get(input.preparationId)
@@ -251,21 +288,32 @@ export class RepairWorkflow {
     requireThat(context.scope === plan.scope && context.task.id === plan.taskId && context.task.project.id === plan.source.id, 'stale', '账号或 Bug 项目已变化。')
     const key = this.key(plan.scope, plan.taskId)
     const existing = await this.existing(key)
+    const automatic = hook?.automatic
+    requireThat(!automatic || !existing, 'pending', '自动修复发现已有执行记录，未再次发送。')
     const restart = restartApproval ? plan.restart : existing?.phase === 'failed' ? { parent: existing, fingerprint: digest(existing) } : undefined
     if (restart) requireThat(digest(existing) === restart.fingerprint, 'stale', '执行记录已变化，请重新核对，未重复发送。')
     else if (existing) return existing
     const project = plan.projects.find(p => p.id === input.projectId)
     requireThat(project && (plan.mapping.kind !== 'mapped' || plan.mapping.project.id === project.id), 'scope', '所选项目不属于当前映射。')
-    const fresh = (await this.cli.projects()).find(p => p.id === project.id)
+    const executor = automatic ? this.automaticCli : this.cli
+    const fresh = (await executor.projects()).find(p => p.id === project.id)
     requireThat(fresh, 'stale', '本地项目已移除，请重新映射。')
-    const target = await this.cli.target(fresh)
+    const target = automatic ? await this.automaticTarget(plan, fresh.id) : await this.cli.target(fresh)
     requireThat(!hook || JSON.stringify(hook.target) === JSON.stringify(target), 'stale', '确认后 CLI 目标目录已变化。')
     const receipt: RepairRecord = { attemptId: randomUUID(), phase: 'preparing', ...(restart ? { restart: { previousAttempt: attemptKey(restart.parent), basis: restartApproval?.basis ?? '上轮未调用 Agent，重新准备', confirmedAt: Date.now() } } : {}), state: 'unknown', projectName: fresh.name, projectId: fresh.id, createdAt: Date.now() }
     const ledger = new RepairJournal(this.root)
     const journal = restart ? ledger.nextFile(key, restart.parent) : join(this.root, key + '.json')
+    if (automatic) {
+      requireThat(await this.selectAutomaticAgent(target, automatic.agentId) === input.agent, 'scope', '自动修复所选 Agent 已变化。')
+      automatic.check()
+      await automatic.beforeStart()
+      await this.ensureRoot()
+      automatic.check()
+    }
     try { await ledger.claim(journal, receipt) }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      requireThat(!automatic, 'pending', '已有并发执行记录，自动修复未重复发送。')
       requireThat(!restart, 'busy', '此轮已登记重新执行，请刷新记录，不能重复发送。')
       const prior = await this.existing(key)
       requireThat(prior, 'busy', '此 Bug 正在准备启动。')
@@ -328,10 +376,14 @@ export class RepairWorkflow {
       requireThat(Buffer.byteLength(prompt) <= 48000, 'size', '包含继续执行说明的消息超过 CLI 预算，未发送。')
       await source.validate()
       requireThat(!hook || source.bug.task.status.id === hook.targetStatus, 'stale', 'Agent 启动前 Bug 已不处于已确认的修复中状态，未启动。')
-      const currentTarget = await this.cli.target(fresh)
+      const currentTarget = automatic ? await this.automaticTarget(plan, fresh.id) : await this.cli.target(fresh)
       requireThat(JSON.stringify(currentTarget) === JSON.stringify(target), 'stale', '项目执行目录已变化。')
-      await this.assertAgent(currentTarget, input.agent)
-      await this.store.set(projectMappingKey(plan.scope, plan.source.id), { sourceProjectId: plan.source.id, targetProjectId: fresh.id })
+      if (automatic) {
+        requireThat(await this.selectAutomaticAgent(currentTarget, automatic.agentId) === input.agent, 'scope', '自动修复所选 Agent 已变化。')
+      } else {
+        await this.assertAgent(currentTarget, input.agent)
+        await this.store.set(projectMappingKey(plan.scope, plan.source.id), { sourceProjectId: plan.source.id, targetProjectId: fresh.id })
+      }
       source.check()
       receipt.directory = directory
       await this.persist(journal, receipt)
@@ -340,9 +392,15 @@ export class RepairWorkflow {
       receipt.phase = 'launching'
       await this.persist(journal, receipt)
       await assertCurrent()
+      if (automatic) {
+        // 收集期间可能被转派或修改；发送前最后核对数据，再由队列确认启动容量。
+        await source.validate()
+        automatic.check()
+        await automatic.beforeLaunch()
+      }
       source.check()
       attempted = true
-      try { Object.assign(receipt, launchReceipt(await this.cli.launch(target, input.agent, prompt))) }
+      try { Object.assign(receipt, launchReceipt(await executor.launch(target, input.agent, prompt, !automatic))) }
       catch { receipt.state = 'unknown' }
       // 面板不引入 CLI 模块；宿主选择的界面与降级原因在这里固化为一句说明。
       const note = surfaceNote(receipt)

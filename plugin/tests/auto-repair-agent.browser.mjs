@@ -51,5 +51,9 @@ export async function exerciseAutoRepairAgent({ evaluate, wait, screenshot }) {
   assert.equal(saved.config.agentId, null)
   assert.equal(saved.config.enabled, false)
   assert.equal(await evaluate(`${field}.value`), '')
-  return { followsByDefault: true, explicitSaved: true, unavailablePreserved: true, previewContinues: true, pausedSave: true }
+  await press('启用自动修复')
+  await wait(`${badge} === '自动修复运行中' && !${field}.disabled`)
+  assert.equal((await status()).config.mode, 'execute')
+  await screenshot('auto-repair-execute-light-360', 'light', 360)
+  return { explicitExecution: true, followsByDefault: true, explicitSaved: true, unavailablePreserved: true, previewContinues: true, pausedSave: true }
 }

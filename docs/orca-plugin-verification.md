@@ -1,12 +1,12 @@
 ---
 document_id: VR-ONES-PLUGIN-001
 document_type: verification-report
-version: "0.7.1"
+version: "0.8.0"
 status: draft
 owner: "Main：实施与定向验证"
-related_requirements: ["REQ-ONES-001", "REQ-ONES-002", "REQ-ONES-003", "REQ-ONES-004", "REQ-ONES-005"]
+related_requirements: ["REQ-ONES-001", "REQ-ONES-002", "REQ-ONES-003", "REQ-ONES-004", "REQ-ONES-005", "REQ-ONES-006"]
 related_documents: ["IMP-ONES-PLUGIN-001: orca-plugin-plan.md", "TSD-ONES-001: ones-api-integration.md", "TSD-COHO-001: coho-attendance-api.md"]
-updated_at: "2026-12-10"
+updated_at: "2026-12-11"
 source_identity: "本次文档基线 main@cc0cdfb8e1335e72ca2eaf894c8855010e94b801；EV-ONES-006 不属于插件执行；历史实施 main@59f1225d439e15cb912b13e959f453e54044d109 + feat/bug-repair-session；最终未提交身份见本机 chat-scratch/f653ebe6031d929d0fa28d15e32aac18/ones-repair-source-identity.json；历史证据身份仅适用于对应章节"
 evidence: ["EV-PLUGIN-002: 本会话定向 runner 结果", "EV-PLUGIN-003: Orca plugin validate/check 结果", "EV-PLUGIN-004: Orca dev load/open/status 与真实登录现场", "EV-ONES-006: ones-api-integration.md §8.1；非插件运行证据"]
 ---
@@ -692,3 +692,11 @@ ORCA_PLUGIN_TEST_ROOT="$PWD/plugin" node --import /Applications/Orca.app/Content
 截图与 JSON 在 `/Users/choshim/Library/Application Support/orca/chat-scratch/auto-repair-hardening`：`auto-repair-{light,dark}-{360,460}.png`、`auto-repair-evidence.json`、`auto-repair-source.sha256`。截图和交互使用虚构数据与隔离宿主。
 
 **未运行**：正式插件重载、真实 ONES 登录与长期轮询、实际派单。未证实 ONES 实例提供服务端项目过滤，仍用现有只读查询并显式报告覆盖不足。未修改 ONES、创建修复 Worktree、启动 Agent 或执行 Git 交付。
+
+## EV-PLUGIN-AUTO-003：从预览到实际派发
+
+2026-12-11，`feat/auto-repair-dispatch`，基线 `main@ea9c17103e46d3e0cf76cbbb5305dfcd45ec8b40`。对应 [REQ-ONES-006](orca-plugin-plan.md#req-ones-006自动修复派发)。
+
+- `tsc -p plugin`、`orca plugin validate`、`git diff --check` 通过。最终定向回归 20/20：执行授权、并发、暂停、恢复、回执未知、手动流程和前台详情隔离等。派发业务链使用真实插件工作流与私有账本；HTTP、CLI 用虚构数据，不是生产联调。
+- 在隔离 Chrome 中打开生产队列组件，使用 `html-worker.ts` 虚构桥接，验证“启用预览”、选择 Agent、暂停、保存及“启用自动修复”的按钮行为。已查看 360 px 浅色与 460 px 深色截图；执行模式截图在任务 Worktree 的 `plugin/.orca/ui-check/auto-repair-execute-light-360.png`。
+- 未安装或重载正式插件，未转移真实 ONES 工单，未启动真实修复 Agent；Orca 之外的并发与远端状态变化不具备跨系统原子保证。

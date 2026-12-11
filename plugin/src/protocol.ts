@@ -38,6 +38,7 @@ declare module 'orca' {
     'status': { output: Answer<Status> }
     'auto.status': { input: { team?: string }; output: Answer<AutoRepairStatus> }
     'auto.agents': { output: Answer<InstalledAgents> }
+    'auto.acknowledgeCapacity': { input: { team: string; token: string }; output: Answer<AutoRepairStatus> }
     'auto.tick': { input: { team?: string }; output: Answer<AutoRepairStatus> }
     'auto.configure': { input: AutoRepairConfigureInput; output: Answer<AutoRepairStatus> }
     'auto.pause': { input: { reason?: string; team?: string }; output: Answer<AutoRepairStatus> }

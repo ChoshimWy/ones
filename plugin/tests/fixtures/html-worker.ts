@@ -72,6 +72,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let listCount = 0
   let reportMode = 'not_run'
   let projectedReport: RepairReport | undefined
+  let autoMode = 'preview'
   let autoEnabled = false
   let autoRevoked = false
   let autoChoices = { projectId: 'all', projectName: '', concurrency: 3, intervalSeconds: 60, agentId: null as string | null }
@@ -80,14 +81,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     { id: 'claude', name: 'Claude Code', preferred: false }
   ]
   const autoStatus = () => ({
-    mode: 'preview',
+    mode: autoMode,
     config: autoRevoked ? null : {
       schema: 1,
       enabled: autoEnabled,
       team: 'team',
       ...autoChoices,
       statuses: ['待处理', '重新打开'],
-      mode: 'preview',
+      mode: autoMode,
       pausedReason: autoEnabled ? '' : '已暂停',
       updatedAt: 1794186000000
     },
@@ -144,6 +145,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         intervalSeconds: Number(input.intervalSeconds),
         agentId: typeof input.agentId === 'string' ? input.agentId : null
       }
+      autoMode = input.mode === 'execute' ? 'execute' : 'preview'
       autoEnabled = input.enabled === true
       autoRevoked = false
       return autoStatus()

@@ -7,9 +7,9 @@ export const AUTO_REPAIR_INTERVAL_MIN = 30
 export const AUTO_REPAIR_INTERVAL_MAX = 300
 export const AUTO_REPAIR_QUEUE_LIMIT = 100
 
-export type AutoRepairMode = 'preview'
+export type AutoRepairMode = 'preview' | 'execute'
 export type AgentSessionState = 'working' | 'blocked' | 'waiting' | 'done'
-export type AutoRepairItemState = 'queued' | 'skipped'
+export type AutoRepairItemState = 'queued' | 'skipped' | 'dispatched'
 
 export type AutoRepairConfig = {
   schema: 1
@@ -27,6 +27,7 @@ export type AutoRepairConfig = {
 }
 
 export type AutoRepairConfigureInput = {
+  mode?: AutoRepairMode
   team: string
   projectId: string
   projectName: string
@@ -61,6 +62,8 @@ export type AutoRepairStatus = {
   skipped: number
   matched: number
   coverage: 'unchecked' | 'reconciled' | 'incomplete' | 'stale'
+  pauseUnsaved?: boolean
+  capacityHold?: string
   reapprovalRequired: boolean
   items: AutoRepairItem[]
   lastScanAt: number | null
@@ -92,7 +95,7 @@ export function readAutoRepairConfig(value: unknown): AutoRepairConfig | null {
   try {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
     const raw = value as Record<string, unknown>
-    requireThat(raw.schema === 1 && raw.mode === 'preview', 'schema', '自动修复配置版本不匹配。')
+    requireThat(raw.schema === 1 && (raw.mode === 'preview' || raw.mode === 'execute'), 'schema', '自动修复配置版本不匹配。')
     requireThat(typeof raw.enabled === 'boolean', 'schema', '自动修复启用状态无效。')
     requireThat(typeof raw.pausedReason === 'string' && raw.pausedReason.length <= 500, 'schema', '自动修复暂停原因无效。')
     const config: AutoRepairConfig = {
@@ -104,9 +107,9 @@ export function readAutoRepairConfig(value: unknown): AutoRepairConfig | null {
       concurrency: integer(raw.concurrency, 1, AUTO_REPAIR_CONCURRENCY_MAX),
       intervalSeconds: integer(raw.intervalSeconds, AUTO_REPAIR_INTERVAL_MIN, AUTO_REPAIR_INTERVAL_MAX),
       // Existing v1 settings had no Agent preference: continue following Orca.
-      agentId: defaultAgentId(raw.agentId === undefined ? null : raw.agentId),
+      agentId: defaultAgentId(raw.mode === 'preview' && raw.agentId === undefined ? null : raw.agentId),
       statuses: [...AUTO_REPAIR_STATUSES],
-      mode: 'preview',
+      mode: raw.mode,
       pausedReason: raw.pausedReason,
       updatedAt: integer(raw.updatedAt, 0, Number.MAX_SAFE_INTEGER)
     }
@@ -119,6 +122,8 @@ export function readAutoRepairConfig(value: unknown): AutoRepairConfig | null {
 
 /// 用户输入必须完整合法；不猜测并发或间隔。
 export function configureInput(input: AutoRepairConfigureInput, now: number): AutoRepairConfig {
+  requireThat(input.mode === undefined || input.mode === 'preview' || input.mode === 'execute', 'input', '自动修复模式无效。')
+  requireThat(typeof input.enabled === 'boolean', 'input', '自动修复启用状态无效。')
   const projectId = input.projectId === 'all' ? 'all' : id(input.projectId)
   const projectName = projectId === 'all' ? '' : text(input.projectName, 500)
   return {
@@ -131,7 +136,7 @@ export function configureInput(input: AutoRepairConfigureInput, now: number): Au
     intervalSeconds: integer(input.intervalSeconds, AUTO_REPAIR_INTERVAL_MIN, AUTO_REPAIR_INTERVAL_MAX),
     agentId: defaultAgentId(input.agentId),
     statuses: [...AUTO_REPAIR_STATUSES],
-    mode: 'preview',
+    mode: input.mode ?? 'preview',
     pausedReason: '',
     updatedAt: now
   }

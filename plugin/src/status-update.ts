@@ -105,7 +105,7 @@ export class StatusWorkflow {
   async businessOptions(detailId: string, goal: StatusGoal) {
     requireThat(goal === '修复中' || goal === '已修复', 'input', '未知业务目标。')
     const options = await this.options(detailId)
-    const report = await this.report(detailId)
+    const report = goal === '已修复' ? await this.report(detailId) : undefined
     const route = statusPath(options.snapshot, goal)
     const context = await this.context(detailId)
     context.check()
@@ -115,9 +115,17 @@ export class StatusWorkflow {
     return { ...options, goal, route, comment: goal === '修复中' ? null : repairComment(report), validationSummary: repairValidationSummary(report), acceptanceStamp: createHash('sha256').update(JSON.stringify(report) ?? '').digest('hex'), noUnitTestsConfirmationRequired: goal === '已修复' && repairRequiresNAConfirmation(report), ...(acceptance ? { acceptance } : {}), ...(acceptanceNote ? { acceptanceNote } : {}), completionBlocker: goal === '已修复' ? repairCompletionBlocker(report) : '' }
   }
   /// 全部未来步骤必填项先校验；没有完整预览不得开始任何状态写入。
-  async businessPreview(input: BusinessInput): Promise<BusinessPreview> {
+  async businessPreview(input: BusinessInput, useCurrentRepairFields?: (task: Task) => void): Promise<BusinessPreview> {
     const context = await this.context(id(input.detailId))
     const options = await this.businessOptions(input.detailId,input.goal)
+    if (useCurrentRepairFields) {
+      useCurrentRepairFields(options.snapshot.task)
+      requireThat(input.goal === '修复中' && options.route.length > 0 && options.writeEnabled, 'scope',
+        '自动修复需要一条可执行的状态路径；请在 Bug 详情处理。')
+      // 只使用 ONES 返回的已有值或步骤默认值；原有预检拒绝缺失和非法必填项。
+      input = { ...input, fields: Object.fromEntries(options.route.map(({ step }) =>
+        [step.id, Object.fromEntries(step.fields.map(field => [field.id, field.value]))])) }
+    }
     requireThat(!options.operation || options.operation.state === 'verified', 'pending', '已有未知状态操作，必须先核对，不能重发。')
     requireThat(!options.completionBlocker, 'validation', options.completionBlocker)
     requireThat(!options.noUnitTestsConfirmationRequired || input.noUnitTestsConfirmed === true, 'confirm', '请明确确认本次无需单元测试且替代检查已完成。')
@@ -126,7 +134,7 @@ export class StatusWorkflow {
     const comment = input.goal === '修复中' ? null : input.comment
     requireThat(input.goal !== '已修复' || typeof comment === 'string', 'input', '请填写修复说明。')
     for (const edge of options.route) transitionIntent({...options.snapshot,task:{...options.snapshot.task,status:edge.source},steps:[edge.step]}, {detailId:input.detailId,stepId:edge.step.id,fields:input.fields[edge.step.id]!,comment}, 'preview1')
-    const confirmedReport = await this.report(input.detailId)
+    const confirmedReport = input.goal === '已修复' ? await this.report(input.detailId) : undefined
     requireThat(input.goal !== '已修复' || (!repairCompletionBlocker(confirmedReport) && (!repairRequiresNAConfirmation(confirmedReport) || input.noUnitTestsConfirmed === true) && createHash('sha256').update(JSON.stringify(confirmedReport) ?? '').digest('hex') === options.acceptanceStamp), 'stale', '验收结果已变化，请重新读取后确认。')
     const view: BusinessPreview = {id:randomUUID(),task:options.snapshot.task,goal:input.goal,route:options.route,fields:input.fields,comment,expiresAt:Date.now()+300000}
     for (const [key,plan] of this.businessPlans) if (plan.view.expiresAt <= Date.now()) this.businessPlans.delete(key)
@@ -134,6 +142,10 @@ export class StatusWorkflow {
     context.check()
     this.businessPlans.set(view.id,{view,detailId:input.detailId,scope:context.scope,snapshot:options.snapshot,reportStamp:JSON.stringify(confirmedReport) ?? ''})
     return view
+  }
+  /// 丢弃未消费的内部预览，避免后台失败占住手动预览额度。
+  discardBusinessPreview(previewId: string): void {
+    this.businessPlans.delete(previewId)
   }
   /// 一次确认串行执行已预览路径；每步仍先持久化、单次发送、独立回读。
   async businessSubmit(previewId: string, confirmed: boolean, expectedGoal: StatusGoal = '已修复'): Promise<BusinessResult> {
@@ -144,8 +156,8 @@ export class StatusWorkflow {
     this.businessPlans.delete(previewId)
     const context = await this.context(plan.detailId)
     requireThat(context.scope === plan.scope && context.task.id === plan.view.task.id, 'identity', '业务目标或身份已变化。')
-    const report = await this.report(plan.detailId)
     if (plan.view.goal === '已修复') {
+      const report = await this.report(plan.detailId)
       requireThat(!repairCompletionBlocker(report), 'validation', repairCompletionBlocker(report))
       requireThat((JSON.stringify(report) ?? '') === plan.reportStamp, 'stale', '修复回执已变化，请重新预览。')
     }
@@ -178,6 +190,7 @@ export class StatusWorkflow {
         }
         // 2. 复用原账本逐步持久化；任何未知结果立即中止，不跨步掩盖失败。
         const operation: StatusOperation = {id:randomUUID(),scope:plan.scope,taskId:live.task.id,createdAt:Date.now(),state:'submitting',intent,asyncToken:null,business:{id:plan.view.id,goal:plan.view.goal,index:index+1,total:plan.view.route.length}}
+        live.check()
         await this.journal.save(operation)
         live.check()
         try {

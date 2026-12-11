@@ -1,11 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import { requireThat } from './domain/model.ts'
-import type { RepairWorkflow } from './repair.ts'
+import { requireThat, type Task } from './domain/model.ts'
+import type { AutomaticRepairGuard, RepairWorkflow } from './repair.ts'
 import type { StatusWorkflow, BusinessPreview } from './status-update.ts'
+/// 执行意图绑定一次完整状态路径和实际本地项目，不保存业务明文包。
+type RepairActionPlan = {
+  input: { preparationId: string; projectId: string; agent: string }
+  target: Awaited<ReturnType<RepairWorkflow['preflight']>>['target']
+  status: BusinessPreview
+}
+
 /// 协调一次业务确认；不拥有第二份状态账本或防重锁。
 export class RepairActions {
   /// 仅保存未确认预览，持久结果仍归 StatusJournal 和修复启动账本。
-  private plans = new Map<string,{input:{preparationId:string;projectId:string;agent:string};target:Awaited<ReturnType<RepairWorkflow['preflight']>>['target'];status:BusinessPreview}>()
+  private plans = new Map<string, RepairActionPlan>()
   constructor(private repair: RepairWorkflow, private statuses: StatusWorkflow) {}
   async restart(input: Parameters<RepairWorkflow['restart']>[0]) {
     return this.repair.restart(input, async detailId => {
@@ -40,7 +47,30 @@ export class RepairActions {
     const plan = this.plans.get(id)
     requireThat(plan && plan.status.expiresAt>Date.now(),'stale','开始修复预览已失效，请重新预览。')
     this.plans.delete(id)
-    return this.repair.start({...plan.input,confirmed:true},{target:plan.target,targetStatus:plan.status.route.at(-1)?.step.target.id ?? plan.status.task.status.id,beforeCollect:async()=>{
+    return this.execute(plan)
+  }
+  /// 后台授权仅用于既有项目映射和当前字段；未满足完整预检时不执行状态路径。
+  async startAutomatic(detailId: string, guard: AutomaticRepairGuard, checkCandidate: (task: Task) => void) {
+    guard.check()
+    const preparation = await this.repair.prepare(detailId, true)
+    let status: BusinessPreview | undefined
+    try {
+      requireThat(preparation.mapping.kind === 'mapped', 'scope', '项目没有唯一可靠的 Orca 映射。')
+      const projectId = preparation.mapping.project.id
+      const { target, agent } = await this.repair.automaticPreflight(preparation.id, projectId, guard.agentId)
+      guard.check()
+      status = await this.statuses.businessPreview({ detailId, goal: '修复中', fields: {}, comment: null }, checkCandidate)
+      guard.check()
+      return await this.execute({ input: { preparationId: preparation.id, projectId, agent }, target, status }, guard)
+    } finally {
+      this.repair.discardPreparation(preparation.id)
+      if (status) this.statuses.discardBusinessPreview(status.id)
+    }
+  }
+  /// 人工与后台都等待完整状态路径回读，未知结果不允许继续发送 Agent。
+  private async execute(plan: RepairActionPlan, automatic?: AutomaticRepairGuard) {
+    return this.repair.start({...plan.input,confirmed:true},{target:plan.target,targetStatus:plan.status.route.at(-1)?.step.target.id ?? plan.status.task.status.id,...(automatic ? { automatic } : {}),beforeCollect:async()=>{
+      automatic?.check()
       const result = await this.statuses.businessSubmit(plan.status.id,true,'修复中')
       requireThat(result.state==='verified','pending','状态更新结果待核实，尚未启动 Agent。请先核对状态操作，不要重复提交。')
     }})

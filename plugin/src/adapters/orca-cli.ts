@@ -48,6 +48,15 @@ export const runCli: CliRunner = (args, cwd) => new Promise((resolve, reject) =>
 })
 export class OrcaCli {
   constructor(private run: CliRunner = runCli) {}
+  /// 后台读写全部固定本机环境，避免继承 Orca 配对环境而与本机会话计数不一致。
+  locally(): OrcaCli {
+    return new OrcaCli((args, cwd) => {
+      // sessions() 已显式指定本机；其余调用补齐本机环境。只检查命令选项，不能让正文充当选项。
+      const options = args.slice(2)
+      const boundLocally = args[0] === 'agent' && args[1] === 'list' && options[0] === '--environment' && options[1] === 'local'
+      return this.run(boundLocally ? args : [...args, '--environment', 'local'], cwd)
+    })
+  }
   /// 本机全部 Agent 会话的只读快照；只信任完整清单，不猜测被截断的行。
   async sessions(): Promise<{ sessions: SessionRow[]; truncated: boolean }> {
     const result = await this.run(['agent', 'list', '--environment', 'local'])
@@ -85,7 +94,7 @@ export class OrcaCli {
     })
   }
   /// Agent 候选只取本机 Orca 实际可启动的清单；不猜测清单内容。
-  async installedAgents(target?: LocalTarget): Promise<InstalledAgents> {
+  async installedAgents(target?: LocalTarget, allowLegacy = true): Promise<InstalledAgents> {
     let result: Record<string, unknown>
     try {
       result = target
@@ -96,7 +105,7 @@ export class OrcaCli {
       // installation. A malformed answer is not "older host" and must not be replaced
       // by a guessed inventory, so only a missing/unusable CLI falls back.
       const code = error instanceof AppError ? error.code : 'cli'
-      if (!target || (code !== 'cli' && code !== 'cli-unavailable')) throw error
+      if (!allowLegacy || !target || (code !== 'cli' && code !== 'cli-unavailable')) throw error
       return { agents: LEGACY_AGENTS, note: '未能读取本机 Orca 的 Agent 清单，已回退到先前已验证的 Codex / Claude Code。' }
     }
     requireThat(Array.isArray(result.agents) && result.truncated !== true, 'partial', 'Orca 的 Agent 清单不完整。')
@@ -148,11 +157,12 @@ export class OrcaCli {
     requireThat(workspaces.length === 1, 'target', '未找到唯一的已有项目主目录；不会创建工作区或选择其它任务分支。')
     return { projectId: project.id, name: project.name, path, selector: `id:${text(workspaces[0]!.id, 6000)}` }
   }
-  launch(target: LocalTarget, agent: string, prompt: string): Promise<Record<string, unknown>> {
+  /// 手动打开会话时聚焦；后台派发不抢占用户当前焦点。
+  launch(target: LocalTarget, agent: string, prompt: string, focus = true): Promise<Record<string, unknown>> {
     // The agent id is validated, never guessed; omitting --surface makes Orca apply
     // this user's own Chat | CLI choice, and the receipt reports the real surface.
     requireThat(/^[A-Za-z0-9_-]{1,100}$/.test(agent), 'input', '请选择本机 Orca 可启动的 Agent。')
-    return this.run(['agent', 'launch', '--agent', agent, '--worktree', target.selector, '--prompt', prompt, '--focus'], target.path)
+    return this.run(['agent', 'launch', '--agent', agent, '--worktree', target.selector, '--prompt', prompt, ...(focus ? ['--focus'] : [])], target.path)
   }
 }
 export type LaunchReceipt = { state: 'sent' | 'unknown' | 'terminal'; sessionId?: string; handle?: string; surface?: 'chat' | 'terminal'; launchReason?: string }

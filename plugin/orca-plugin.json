@@ -31,7 +31,7 @@
         "text": "自动修复",
         "icon": "bot",
         "tone": "neutral",
-        "tooltip": "ONES 自动修复预览",
+        "tooltip": "ONES 自动修复队列",
         "command": "onesWorkbench.autoToggle"
       }
     ]

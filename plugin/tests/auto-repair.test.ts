@@ -21,6 +21,7 @@ const task = (id: string, number: number, project: Option, status = '待处理')
 function harness(pages: TaskPage[], options: {
   projects?: Option[]
   sessions?: { state: 'working' | 'blocked' | 'waiting' | 'done' }[]
+  dispatch?: AutoRepairDependencies['dispatch']
   launch?: (scope: string, taskId: string) => Promise<PreviewLaunchState>
   truncated?: boolean
   listError?: AppError
@@ -34,6 +35,10 @@ function harness(pages: TaskPage[], options: {
   let listCalls = 0
   const projects = options.projects ?? [{ id: 'local', name: 'SidusLinkPro' }]
   const deps = {
+    dispatch: (input: Parameters<AutoRepairDependencies['dispatch']>[0]) => {
+      assert.ok(options.dispatch, 'preview cannot dispatch')
+      return options.dispatch(input)
+    },
     listContext: async () => {
       listCalls++
       if (options.listError) throw options.listError
@@ -57,7 +62,7 @@ function harness(pages: TaskPage[], options: {
     },
     launchState: async (scope: string, taskId: string) => options.launch?.(scope, taskId) ?? 'none' as const,
     projects: async () => projects,
-    installedAgents: async () => options.installedAgents?.() ?? { agents: [] },
+    installedAgents: async () => options.installedAgents?.() ?? { agents: [{ id: 'codex', name: 'Codex', preferred: true }] },
     sessions: async () => ({ sessions: options.sessions ?? [], truncated: options.truncated === true }),
     store: {
       get: async (key: string) => store.get(key) ?? null,
@@ -496,4 +501,168 @@ test('auto repair: real journal is scoped and read without changing the journal 
       assert.equal(await readFile(recorded.path, 'utf8'), recorded.bytes)
     } finally { scheduler.stop() }
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+async function settled(scheduler: AutoRepair) {
+  for (let n = 0; n < 100; n++) {
+    await new Promise(resolve => setImmediate(resolve))
+    const status = await scheduler.status('team')
+    if (!status.running) return status
+  }
+  assert.fail('dispatch did not settle')
+}
+
+test('execute requires explicit mode; fills fresh working slots and does not relaunch after restart', async () => {
+  const source = { id: 'p', name: 'Sidus Link Pro' }
+  const seen: string[] = []
+  const sessions: { orcaSessionId: string; state: 'working' }[] = []
+  const { scheduler, restore } = harness([{ items: ['a','b','c'].map((id,i) => task(id,i,source)), nextCursor: null }], {
+    sessions,
+    launch: async (_, id) => seen.includes(id) ? 'recorded' : 'none',
+    dispatch: async input => {
+      await input.beforeStart()
+      await input.beforeLaunch()
+      seen.push(input.task.id)
+      sessions.push({ orcaSessionId: 'orca_session_id:' + input.task.id, state: 'working' })
+      return { state: 'sent', sessionId: input.task.id }
+    }
+  })
+  try {
+    await enable(scheduler)
+    assert.deepEqual(seen, [])
+    await enable(scheduler, { mode:'execute', concurrency:2 })
+    const result = await settled(scheduler)
+    assert.deepEqual(seen, ['a','b'])
+    assert.deepEqual(result.items.map(x => x.state), ['dispatched','dispatched','queued'])
+  } finally { scheduler.stop() }
+  const next = restore()
+  try {
+    await next.start()
+    assert.deepEqual(seen, ['a','b'])
+    sessions.shift()
+    await next.tick('team')
+    assert.deepEqual(seen, ['a','b','c'])
+  } finally { next.stop() }
+})
+
+test('execute: unknown receipt blocks subsequent Bug across restart, until explicit reconciliation while paused', async () => {
+  const seen: string[] = []
+  const source = { id: 'p', name: 'Sidus Link Pro' }
+  const {scheduler,restore} = harness([{items:['a','b'].map((id,i)=>task(id,i,source)),nextCursor:null}],{
+    launch: async (_,id) => seen.includes(id) ? 'unknown' : 'none',
+    dispatch: async input => {
+      await input.beforeStart(); await input.beforeLaunch()
+      seen.push(input.task.id)
+      return {state:'unknown'}
+    }
+  })
+  try {
+    await enable(scheduler,{mode:'execute'})
+    const status = await settled(scheduler)
+    assert.ok(status.capacityHold)
+    await assert.rejects(scheduler.acknowledgeCapacity('team',status.capacityHold))
+  } finally {scheduler.stop()}
+  const next = restore()
+  try {
+    await next.start()
+    assert.deepEqual(seen,['a'])
+    const paused = await next.pause('核对中','team')
+    await assert.rejects(next.acknowledgeCapacity('team','wrong'))
+    await next.acknowledgeCapacity('team',paused.capacityHold!)
+    await next.resume('team')
+    await settled(next)
+    assert.deepEqual(seen,['a','b'])
+  } finally {next.stop()}
+})
+
+test('execute: truncated inventory, capacity change or pause during preflight prevents all business writes',async()=>{
+  const source = {id:'p', name:'Sidus Link Pro'}
+  for (const scenario of ['truncated','full','pause']) {
+    let preflights=0, writes=0
+    const entered=latch(), release=latch()
+    const sessions:{state:'working'}[]=[]
+    const {scheduler}=harness([{items:[task('a',1,source)],nextCursor:null}],{
+      sessions,truncated:scenario==='truncated',
+      dispatch:async input=>{
+        preflights++
+        entered.resolve(); await release.promise
+        await input.beforeStart(); writes++
+        await input.beforeLaunch()
+        return {state:'sent',sessionId:'a'}
+      }
+    })
+    try {
+      await enable(scheduler,{mode:'execute',concurrency:1})
+      if(scenario!=='truncated') {
+        await entered.promise
+        if(scenario==='full') sessions.push({state:'working'})
+        else await scheduler.pause()
+        release.resolve()
+      }
+      await settled(scheduler)
+      assert.equal(writes,0)
+      assert.equal(preflights,scenario==='truncated'?0:1)
+    } finally {release.resolve(); scheduler.stop()}
+  }
+})
+
+test('execute: a Bug needing manual fields does not starve later eligible Bugs', async () => {
+  const source = { id: 'p', name: 'Sidus Link Pro' }
+  const inspected: string[] = []
+  const { scheduler } = harness([{ items: ['a','b','c'].map((id,i) => task(id,i,source)), nextCursor: null }], {
+    dispatch: async input => {
+      inspected.push(input.task.id)
+      if (input.task.id !== 'c') throw new AppError('input', '缺少必填字段。')
+      await input.beforeStart()
+      await input.beforeLaunch()
+      return { state: 'terminal' }
+    }
+  })
+  try {
+    await enable(scheduler, { mode: 'execute', concurrency: 1 })
+    const first = await settled(scheduler)
+    assert.equal(first.skipped, 2)
+    const next = await scheduler.tick('team')
+    assert.deepEqual(inspected, ['a', 'b', 'c'])
+    assert.equal(next.items.find(x => x.taskId === 'c')?.reason, '已启动终端，需核对会话')
+    assert.ok(next.capacityHold)
+  } finally { scheduler.stop() }
+})
+
+test('execute: cannot upgrade preview when no default Agent or explicit Agent is unavailable', async () => {
+  const { scheduler, store } = harness([{ items: [], nextCursor: null }], { installedAgents: async () => ({agents:[]}) })
+  try {
+    await enable(scheduler)
+    const preview = store.get(AUTO_REPAIR_CONFIG_KEY)
+    for (const agentId of [null, 'removed']) {
+      await assert.rejects(enable(scheduler, { mode:'execute', agentId }), /不可用/)
+      assert.deepEqual(store.get(AUTO_REPAIR_CONFIG_KEY), preview)
+    }
+  } finally { scheduler.stop() }
+})
+
+test('execute: pause fences a pending dispatch even when saving the pause fails', async () => {
+  const reached = latch(), release = latch()
+  let writes = 0
+  const options = {
+    storageError: false,
+    dispatch: async (input: Parameters<AutoRepairDependencies['dispatch']>[0]) => {
+      reached.resolve()
+      await release.promise
+      await input.beforeStart()
+      writes++
+      await input.beforeLaunch()
+      return { state: 'sent' as const, sessionId: 's' }
+    }
+  }
+  const { scheduler } = harness([{ items: [task('a',1,{ id:'p', name:'Sidus Link Pro' })], nextCursor:null }],options)
+  try {
+    await enable(scheduler,{mode:'execute'})
+    await reached.promise
+    options.storageError = true
+    await assert.rejects(scheduler.pause(), /本次会话已暂停/)
+    release.resolve()
+    assert.equal((await settled(scheduler)).config?.enabled,false)
+    assert.equal(writes,0)
+  } finally { release.resolve(); scheduler.stop() }
 })

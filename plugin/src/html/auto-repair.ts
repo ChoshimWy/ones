@@ -26,7 +26,7 @@ const defaults = (context: AutoRepairContext): LocalChoice => ({
   agentId: null
 })
 
-/// Bug 页内的只读自动修复队列。本阶段只展示筛选结果，绝不启动 Agent 或写 ONES。
+/// 预览和执行是独立授权；已有预览设置不能隐式升级为执行。
 export class AutoRepairView {
   readonly element = el('section', 'card stack auto-repair')
   private context: AutoRepairContext = { team: '', connected: false, projects: [], projectId: 'all', projectName: '' }
@@ -186,7 +186,7 @@ export class AutoRepairView {
     }
   }
 
-  private configure(enabled: boolean): void {
+  private configure(enabled: boolean, mode: AutoRepairConfig['mode'] = this.config()?.mode ?? 'preview'): void {
     if (!this.context.team) return
     void this.run(signal => request<AutoRepairStatus>('auto.configure', {
       team: this.context.team,
@@ -195,7 +195,7 @@ export class AutoRepairView {
       concurrency: this.local.concurrency,
       intervalSeconds: this.local.intervalSeconds,
       agentId: this.local.agentId,
-      enabled
+      enabled, mode
     }, signal), true)
   }
 
@@ -250,7 +250,7 @@ export class AutoRepairView {
         ? `上次检查 ${new Date(data.lastScanAt).toLocaleTimeString()}`
         : '尚未检查')
     )
-    const badge = el('span', 'auto-repair-badge', enabled ? '预览运行中'
+    const badge = el('span', 'auto-repair-badge', enabled ? (config.mode === 'execute' ? '自动修复运行中' : '预览运行中')
       : data?.reapprovalRequired ? '需重新启用' : config?.pausedReason ? '已暂停' : '未启用')
     badge.dataset.state = enabled ? 'running' : (config?.pausedReason || data?.reapprovalRequired) ? 'paused' : 'idle'
     const projectField = select(
@@ -301,21 +301,31 @@ export class AutoRepairView {
     )
     const controls = el('div', 'auto-repair-controls', projectField, agentField, concurrencyField, intervalField)
     const actions = row(
+      !enabled || config?.mode !== 'execute'
+        ? button('启用自动修复', () => this.configure(true, 'execute'), this.busy || !teamReady || this.agentsFailed || missingAgent || (!agentId && !preferred))
+        : null,
       enabled
         ? button('暂停自动修复', () => this.pause(), this.busy)
-        : button('启用预览', () => this.configure(true), this.busy || !teamReady),
+        : button('启用预览', () => this.configure(true, 'preview'), this.busy || !teamReady),
       config && this.dirty
-        ? button('应用设置', () => this.configure(enabled), this.busy || !teamReady)
+        ? button(enabled && config.mode === 'execute' ? '应用并按新设置派发' : '应用设置', () => this.configure(enabled), this.busy || !teamReady)
+        : null,
+      data?.pauseUnsaved ? button('重试保存暂停状态', () => this.pause(), this.busy) : null,
+      !enabled && data?.capacityHold
+        ? button('已核对上次会话，释放占用', () => this.run(signal => request<AutoRepairStatus>('auto.acknowledgeCapacity',
+          { team: this.context.team, token: data.capacityHold }, signal)), this.busy || !teamReady)
         : null,
       button('立即检查', () => this.scan(), this.busy || !teamReady || !enabled)
     )
     const messages = [
       !teamReady ? notice('请先登录 ONES 并选择团队。') : null,
       this.agentsFailed ? notice('无法读取本机 Orca 的 Agent 清单；已保留选择，不影响预览。', true) : null,
-      missingAgent && this.agentInventory ? notice(`已选 Agent「${agentId}」不可用，请重新选择。预览仍可继续收集 Bug。`, true) : null,
+      missingAgent && this.agentInventory ? notice(`已选 Agent「${agentId}」不可用，请重新选择。仍会收集 Bug，不会改用其他 Agent。`, true) : null,
       this.agentInventory?.note && !missingAgent ? notice(this.agentInventory.note) : null,
       this.agentInventory && agents.length > 0 && !preferred && agentId === null ? notice('Orca 未标记默认 Agent，也可在此指定一个。') : null,
-      data?.atCapacity ? notice('当前已满载；预览仍会继续收集 Bug。') : null,
+      data?.pauseUnsaved ? notice('暂停仅在本次会话有效。请在重启 Orca 前重试保存。', true) : null,
+      data?.capacityHold ? notice('上次启动的会话占用待核实。能从 Orca 会话清单确认时会继续；否则请暂停队列，手动确认会话已结束后再释放占用。') : null,
+      data?.atCapacity ? notice('当前已满载；继续收集 Bug，暂不派发。') : null,
       data?.teamMismatch ? notice('自动修复正为另一个团队运行；在此启用会改用当前团队。') : null,
       data?.coverage === 'incomplete' ? notice('扫描不完整；待核对的 Bug 不计入已发现数。') : null,
       data?.coverage === 'stale' ? notice(data.lastScanAt ? '本轮扫描失败，下方为上次快照。' : '本轮扫描失败，尚无队列。', true) : null,
@@ -329,7 +339,7 @@ export class AutoRepairView {
         el('h2', '', '自动修复队列'),
         badge
       ),
-      text('只读预览：持续收集符合项目和状态的缺陷并排队，本阶段不改 ONES、不创建 Worktree、不启动 Agent。', true),
+      text('启用自动修复后，队列会把所选范围内的 Bug 更新为「修复中」，并将正文、评论和附件交给所选 Agent。仅查看候选请用「启用预览」。', true),
       metrics,
       controls,
       actions,
@@ -355,7 +365,7 @@ export class AutoRepairView {
       title.title = item.name
       const result = item.state === 'queued'
         ? el('span', 'auto-repair-result', '已排队')
-        : el('span', 'auto-repair-result is-skipped', item.reason || '跳过')
+        : el('span', item.state === 'dispatched' ? 'auto-repair-result' : 'auto-repair-result is-skipped', item.reason || '跳过')
       result.title = result.textContent ?? ''
       return el('tr', 'auto-repair-row',
         el('td', 'auto-repair-number', `#${item.number}`),

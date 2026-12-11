@@ -6,7 +6,7 @@ import type { HoursMonth, HoursMonthStore, HoursTasks } from './hours-cache.ts'
 import { classifyDay, monthDates, businessDate, type MissingDay } from './domain/missing-hours.ts'
 import { OnesTransitions } from './adapters/ones-transitions.ts'
 import { filterProject, projectMappingKey, type ProjectMapping } from './domain/project-mapping.ts'
-import type { Option } from './domain/model.ts'
+import type { Option, Task } from './domain/model.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { type Allocation, type Attendance, type Preview, type Site, type Status, type Worklog, AppError, id, record, requireThat, text, validDate } from './domain/model.ts'
 import { apiHours, attendanceBudget, checkAllocations, existingMinutes, startSeconds } from './domain/attendance.ts'
@@ -23,6 +23,8 @@ import type { BugContent } from './domain/bug-content.ts'
 export interface Store { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void>; delete(key: string): Promise<void> }
 export interface Vault { get(key: string): Promise<string | null>; set(key: string, value: string): Promise<void>; delete(key: string): Promise<void> }
 export interface Dependencies { store: Store; vault: Vault; protection(): Promise<boolean>; fetcher?: Fetcher; writesVerified?: boolean; hoursCache?: HoursMonthStore; consumeHoursAcceptance?: (grant: HoursAcceptanceGrant) => Promise<void> }
+/// 后台派发仅持有身份和任务引用，不占用面板详情或其媒体资源。
+type AutoRepairDetail = { id: string; team: string; identity: string; scope: string; initial: Task; check(): void }
 type SavedLogin = { account: string; password: string; principal: string; httpAcknowledged: boolean; paused: boolean; retryAfter: number }
 type Snapshot = { input: DayInput; data: Day; identity: string; stamp: string }
 type Confirmation = { view: Preview; snapshot: Snapshot; input: PreviewInput; identity: string }
@@ -47,6 +49,7 @@ export class Workbench {
   private detailEpoch = 0
   private detailRequest?: string
   private detail?: { team: string; taskId: string; identity: string; media: BugMediaStore; view: BugDetail }
+  private autoRepairDetail?: AutoRepairDetail
   private writeBusy = false
   private onesTransport: Transport
   private cohoTransport: Transport
@@ -489,9 +492,45 @@ export class Workbench {
       }
     }
   }
-  /// 状态业务上下文固定在当前详情，关闭或切身份立即撤销未发送确认。
+  /// 建立一次后台详情租约；仅状态与修复工作流可引用，面板媒体仍绑定前台详情。
+  async openAutoRepairDetail(team: string, scope: string, initial: Task, authorized: () => void) {
+    await this.ensureOnesReady()
+    authorized()
+    const client = this.ones(team), identity = this.identity()
+    requireThat(this.scope(client) === scope, 'identity', '自动修复所属账号已变化。')
+    requireThat(!this.autoRepairDetail, 'busy', '已有一个后台修复正在派发。')
+    const detail: AutoRepairDetail = {
+      id: randomUUID(), team, identity, scope, initial,
+      check: () => {
+        authorized()
+        requireThat(this.autoRepairDetail === detail && identity === this.identity() && this.scope(this.ones(team)) === scope,
+          'identity', '自动修复所属账号已变化。')
+      }
+    }
+    this.autoRepairDetail = detail
+    return { detailId: detail.id, dispose: () => { if (this.autoRepairDetail === detail) this.autoRepairDetail = undefined } }
+  }
+  /// 后台每次按本人负责人范围读取，而非仅按 Bug ID 读取；验回同一项目和类型。
+  private async assignedRepairTask(detail: AutoRepairDetail, client: OnesClient, signal?: AbortSignal) {
+    detail.check()
+    const reader = await client.repairReader(signal)
+    const task = await reader.task(detail.initial.id)
+    detail.check()
+    requireThat(task && task.project.id === detail.initial.project.id && task.issueType.id === detail.initial.issueType.id,
+      'scope', 'Bug 已不属于当前负责人、项目或缺陷类型。')
+    return task
+  }
+  /// 状态业务上下文绑定对应前台/后台详情；关闭、暂停或切身份撤销未发送确认。
   async transitionContext(detailId: string) {
     await this.ensureOnesReady()
+    const background = this.autoRepairDetail
+    if (background?.id === detailId) {
+      const client = this.ones(background.team)
+      background.check()
+      await client.assertIdentity()
+      const task = await this.assignedRepairTask(background, client)
+      return { scope: background.scope, task, adapter: new OnesTransitions(this.onesTransport, client.session, background.team), check: background.check }
+    }
     const detail = this.currentDetail(detailId), client = this.ones(detail.team)
     await client.assertIdentity()
     const check = () => { requireThat(this.currentDetail(detailId) === detail, 'stale', '详情或身份已变化，请重新打开。') }
@@ -501,39 +540,55 @@ export class Workbench {
     detail.view = { ...detail.view, task }
     return { scope: this.scope(client), task, adapter: new OnesTransitions(this.onesTransport, client.session, detail.team), check }
   }
+  /// 修复准备读取最新后台任务；手动流程保留已选中的面板详情。
   async repairContext(detailId: string) {
     await this.ensureOnesReady()
+    const background = this.autoRepairDetail
+    if (background?.id === detailId) {
+      const client = this.ones(background.team)
+      background.check()
+      await client.assertIdentity()
+      return { scope: background.scope, task: await this.assignedRepairTask(background, client) }
+    }
     const detail = this.currentDetail(detailId)
     const client = this.ones(detail.team)
     await client.assertIdentity()
     requireThat(this.currentDetail(detailId) === detail, 'stale', '详情或账号已变化。')
     return { scope: this.scope(client), task: detail.view.task }
   }
+  /// 收集最新正文及全部媒体；后台通过负责人范围和派发授权保护每次读取。
   async collectRepair(detailId: string, signal?: AbortSignal) {
     await this.ensureOnesReady()
-    const detail = this.currentDetail(detailId)
-    const client = this.ones(detail.team)
+    const candidate = this.autoRepairDetail
+    const background = candidate?.id === detailId ? candidate : undefined
+    const detail = background ? undefined : this.currentDetail(detailId)
+    const team = background?.team ?? detail!.team
+    const client = this.ones(team)
     const check = () => {
-      requireThat(!signal?.aborted && this.currentDetail(detailId) === detail, 'stale', '详情或账号已变化，已取消启动。')
+      signal?.throwIfAborted()
+      if (background) background.check()
+      else requireThat(this.currentDetail(detailId) === detail, 'stale', '详情或账号已变化，已取消启动。')
     }
+    check()
     await client.assertIdentity(signal)
     check()
-    const task = await client.task(detail.taskId, signal)
-    await client.assertBug(task, signal)
-    requireThat(task.project.id === detail.view.task.project.id, 'stale', 'Bug 项目已变化，请刷新详情。')
+    const readTask = () => background ? this.assignedRepairTask(background, client, signal) : client.task(detail!.taskId, signal)
+    const task = await readTask()
+    if (!background) await client.assertBug(task, signal)
+    requireThat(task.project.id === (background?.initial ?? detail!.view.task).project.id, 'stale', 'Bug 项目已变化，请刷新详情。')
     const reader = client.details(), body = await reader.content(task, signal)
     const comments = await allPages(await reader.comments(task.id, undefined, signal), before => reader.comments(task.id, before, signal))
     const attachments = await allPages(await reader.attachments(task.id, undefined, signal), before => reader.attachments(task.id, before, signal))
     check()
     const bug: CompleteBug = { task, ...body, comments, attachments }
-    const media = new BugMediaStore(this.onesTransport, detail.team, client.session.token)
+    const media = new BugMediaStore(this.onesTransport, team, client.session.token)
     try { media.allow(mediaIds(bug)) } catch (error) { media.dispose(); throw error }
     return {
       bug,
       read: async (resource: string, offset: number) => { check(); return media.readAttachment(media.detailId, resource, offset, signal) },
       validate: async () => {
         await client.assertIdentity(signal)
-        const freshTask = await client.task(task.id, signal)
+        const freshTask = await readTask()
         const fresh = await reader.content(freshTask, signal)
         check()
         requireThat(JSON.stringify(freshTask) === JSON.stringify(task) && fresh.updatedAt === body.updatedAt, 'stale', 'Bug 收集期间已更新，请刷新后重试。')

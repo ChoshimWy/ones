@@ -469,7 +469,7 @@ button.primary { background: var(--orca-primary); color: var(--orca-primary-fore
 .calendar-punch-label { color: var(--orca-muted-foreground); }
 .calendar-punch-time { white-space: normal; word-break: keep-all; overflow-wrap: normal; font-variant-numeric: tabular-nums; }
 
-/* 自动修复只读预览：窄侧栏内不横向溢出。 */
+/* 自动修复队列：窄侧栏内不横向溢出。 */
 .auto-repair { gap: 10px; }
 .auto-repair-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .auto-repair-badge { flex: 0 0 auto; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--orca-border); font-size: 11px; color: var(--orca-muted-foreground); white-space: nowrap; }

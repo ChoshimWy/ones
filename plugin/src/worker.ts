@@ -2,6 +2,7 @@ import { HoursAcceptance } from './hours-acceptance.ts'
 import { HoursCache } from './hours-cache.ts'
 import { privateDataRoot } from './private-files.ts'
 import { join } from 'node:path'
+import { dispatchAutoRepair } from './auto-dispatch.ts'
 import { AutoRepair } from './auto-repair.ts'
 import { RepairActions } from './repair-actions.ts'
 import { StatusWorkflow } from './status-update.ts'
@@ -38,35 +39,38 @@ export default function activate(orca: OrcaWorkerApi): void {
     delete: (key: string) => orca.storage.delete(key)
   }
   const cli = new OrcaCli()
-  const repair = new RepairWorkflow(service, store, cli)
+  const queueCli = cli.locally()
+  const repair = new RepairWorkflow(service, store, cli, undefined, undefined, queueCli)
+  // 手动与后台共用已验证的状态流程和启动账本，不另外授权工时或描述写入。
+  const transitions = new StatusWorkflow(detailId => service.transitionContext(detailId), undefined, true, async detailId => (await repair.result(detailId))?.report)
+  const repairActions = new RepairActions(repair, transitions)
   const statusBar = async (status: AutoRepairStatus): Promise<void> => {
     const config = status.config
+    const preview = config?.mode !== 'execute'
     const text = !config?.enabled
-      ? config?.pausedReason ? '自动修复 暂停' : '自动修复 预览'
-      : `自动修复 ${status.sessionsKnown ? status.working : '—'}/${config.concurrency}`
+      ? config?.pausedReason ? '自动修复 暂停' : '自动修复 未启用'
+      : `${preview ? '队列预览' : '自动修复'} ${status.sessionsKnown ? status.working : '—'}/${config.concurrency}`
     const tone = config?.enabled
       ? status.sessionsKnown && !status.atCapacity ? 'accent' : 'warning'
       : config?.pausedReason ? 'warning' : 'neutral'
     const tooltip = !config?.enabled
-      ? config?.pausedReason || '自动修复预览已停止；打开 ONES 工作台可重新启用。'
+      ? config?.pausedReason || '自动修复队列未启用；打开 ONES 工作台设置。'
       : status.sessionsKnown
-        ? `正在执行 ${status.working} 个 Agent，上限 ${config.concurrency}；只读预览。`
-        : '无法确认本机 Orca 正在执行的 Agent 数；只读预览。'
+        ? `正在执行 ${status.working} 个 Agent，上限 ${config.concurrency}；${preview ? '只读预览' : status.atCapacity ? '暂不派发' : '自动派发已启用'}。`
+        : preview ? '无法确认本机 Orca 正在执行的 Agent 数；只读预览。' : '无法确认本机 Orca 会话容量，暂停派发。'
     await orca.host.call('statusBar.update', { id: 'auto-repair', text, tone, tooltip }).catch(() => {})
   }
   autoRepair = new AutoRepair({
+    dispatch: input => dispatchAutoRepair(service, repairActions, input),
     listContext: (team, scope) => service.repairListContext(team, undefined, scope),
     scopeContext: (team, signal) => service.repairCacheContext(team, signal),
     launchState: (scope, taskId) => repair.previewLaunchState(scope, taskId),
-    projects: () => cli.projects(),
-    installedAgents: () => cli.installedAgents(),
+    projects: () => queueCli.projects(),
+    installedAgents: () => queueCli.installedAgents(),
     sessions: () => cli.sessions(),
     store,
     onStatus: status => { void statusBar(status) }
   })
-  // 2026-11-10 正式 Worker 两步状态流转及独立回读已验证；仅开放 Adapter 支持的步骤；与工时新增/描述权限独立。
-  const transitions = new StatusWorkflow(detailId => service.transitionContext(detailId), undefined, true, async detailId => (await repair.result(detailId))?.report)
-  const repairActions = new RepairActions(repair,transitions)
   orca.panels.handle('bugs.businessOptions', input => answer(() => transitions.businessOptions(input.detailId,'已修复')))
   orca.panels.handle('bugs.businessPreview', input => answer(() => transitions.businessPreview({...input,goal:'已修复'})))
   orca.panels.handle('bugs.businessSubmit', input => answer(() => transitions.businessSubmit(input.previewId,input.confirmed)))
@@ -90,10 +94,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('repair.start', input => answer(() => repairActions.start(input.previewId,input.confirmed)))
   orca.panels.handle('status', () => answer(() => service.status()))
   orca.panels.handle('auto.status', input => answer(() => autoRepair!.status(input.team)))
-  orca.panels.handle('auto.agents', () => answer(() => cli.installedAgents()))
-  orca.panels.handle('auto.tick', input => answer(() => autoRepair!.tick(input.team)))
+  orca.panels.handle('auto.agents', () => answer(() => queueCli.installedAgents()))
+  orca.panels.handle('auto.tick', input => answer(() => autoRepair!.requestScan(input.team)))
   orca.panels.handle('auto.configure', (input, context) => answer(() => autoRepair!.configure(input, context.signal)))
   orca.panels.handle('auto.pause', input => answer(() => autoRepair!.pause(input.reason, input.team)))
+  orca.panels.handle('auto.acknowledgeCapacity', input => answer(() => autoRepair!.acknowledgeCapacity(input.team, input.token)))
   orca.panels.handle('auto.resume', input => answer(() => autoRepair!.resume(input.team)))
   orca.panels.handle('auth.login', (input, context) => answer(async () => {
     const status = await service.login(input, context.signal)
@@ -102,7 +107,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }))
   orca.panels.handle('auth.forget', input => answer(() => service.forgetLogin(input.site)))
   orca.panels.handle('auth.logout', input => answer(async () => {
-    if (input.site === 'ones') await autoRepair?.revokeAccess('已退出 ONES，请重新登录后启用预览。').catch(() => {})
+    if (input.site === 'ones') await autoRepair?.revokeAccess('已退出 ONES，请重新登录后启用队列。').catch(() => {})
     return service.logout(input.site)
   }))
   orca.panels.handle('bugs.statuses', (input, context) => answer(() => service.bugStatuses(input.team, context.signal)))
@@ -131,10 +136,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('onesWorkbench.autoToggle', async () => {
     try {
       const current = await autoRepair!.status()
-      if (!current.config) return '请先在 ONES 工作台「我的 Bug」中启用自动修复预览。'
+      if (!current.config) return '请先在 ONES 工作台「我的 Bug」中启用自动修复队列。'
       const next = current.config.enabled ? await autoRepair!.pause() : await autoRepair!.resume(current.config.team)
       void statusBar(next)
-      return next.config?.enabled ? '自动修复已继续。' : '自动修复已暂停。'
+      return next.config?.enabled ? (next.config.mode === 'preview' ? '队列预览已继续。' : '自动修复已继续。') : '自动修复已暂停。'
     } catch (error) {
       return safeFailure(error).message
     }
