@@ -121,13 +121,17 @@ try{
       const report=parseRepairReport({...f.report,reportVersion:3,sourceIdentity:'HEAD fixture; final_source_digest='+f.evidence.before.source,validation:{...f.report.validation,evidence:[],unitTests:{status:'passed',passed:1,total:1,failed:0,skipped:0,notRun:0},managedEvidence:{kind:'apple_selected_test',runId:f.run,sourceDigest:f.evidence.before.source}}})
       for(const mode of ['passed','pending']){
         const projected=await f.projector.project(mode==='passed'?report:{...report,validation:{...report.validation,managedEvidence:{...report.validation.managedEvidence,sourceDigest:'b'.repeat(64)}}})
+        assert.equal(projected.acceptanceEvidence?.state,mode==='passed'?'verified':'pending')
+        if(mode==='pending')assert.equal(projected.acceptanceEvidence.reasonCode,'source')
         await page.evaluate(report=>orca.host.call('plugin.request',{name:'fixture.projected-report',input:{report}}),projected)
         await page.evaluate(()=>orca.host.call('plugin.request',{name:'fixture.implementation',input:{seeded:true}}))
         await page.getByRole('tab',{name:'实施',exact:true}).click()
         await page.getByRole('button',{name:'刷新执行记录',exact:true}).click()
         const message=mode==='passed'?'验收状态：1/1项验证已通过':'验收状态：测试证据待核对'
-        await page.getByText(message,{exact:true}).waitFor()
-        await page.locator('.implementation-table .bug-item').first().click()
+        const implementation=page.locator('.implementation-table')
+        await implementation.getByText('已在隔离 Worktree 修复',{exact:true}).waitFor()
+        assert.equal(await implementation.getByText(/^验收状态：/).count(),0)
+        await implementation.locator('.bug-item').first().click()
         await page.locator('.detail-toolbar').getByRole('button',{name:'查看执行记录',exact:true}).click()
         const progress=page.getByRole('heading',{name:'修复进度',exact:true}).locator('..')
         await progress.getByText(message,{exact:true}).waitFor()
@@ -136,12 +140,21 @@ try{
         await page.getByRole('button',{name:'更新状态',exact:true}).click()
         const form=page.getByRole('heading',{name:'更新为已修复',exact:true}).locator('..')
         await form.getByText(message,{exact:true}).waitFor()
-        assert.equal(await page.getByRole('button',{name:'预览状态更新',exact:true}).isEnabled(),mode==='passed')
+        await form.getByLabel('完成修复 · 根因 *（必填）',{exact:true}).selectOption('logic')
+        const preview=form.getByRole('button',{name:'预览状态更新',exact:true})
+        assert.equal(await preview.isEnabled(),mode==='passed')
         if(mode==='pending')await form.getByText(projected.acceptanceEvidence.note,{exact:true}).waitFor()
         await screenshot('completion-evidence-'+mode,'dark',460)
+        if(mode==='passed'){
+          await preview.click()
+          await page.locator('[data-status-preview]').waitFor()
+        }
       }
+      const calls=await page.evaluate(()=>orca.host.call('plugin.request',{name:'fixture.calls',input:{}}).then(r=>r.output.value.calls))
+      assert.equal(calls.filter(name=>name==='bugs.businessPreview').length,1)
+      assert.equal(calls.includes('bugs.businessSubmit'),false)
       assert.deepEqual(errors,[])
-      const evidence={environment:'Chrome production HTML + real evidence projector on fictional files; no live ONES writes',checks:['structured 1/1 across list detail and status form','source mismatch shows specific reason and disables preview','360px light and 460px dark without overflow'],pageErrors:errors}
+      const evidence={environment:'Chrome production HTML + real evidence projector on fictional files; no live ONES writes',checks:['implementation only shows repair progress; detail and status form show verified 1/1','matching evidence opens a preview without submission','source mismatch shows specific reason and disables preview even with required fields filled','360px light and 460px dark without overflow'],pageErrors:errors}
       await writeFile(join(output,'evidence-contract-ui.json'),JSON.stringify(evidence,null,2))
       console.log(JSON.stringify(evidence))
     }finally{await f.close()}

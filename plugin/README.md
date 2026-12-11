@@ -133,7 +133,7 @@ Agent 开始前读取消息指定的 `receipt-instructions.md`，按其中完整
 - `validation.unitTests`：`status` 与 `passed/failed/skipped/notRun/total`，均按单元测试 runner 的真实结果填写非负安全整数；total 等于四类之和，全部通过且 total>0 才为 passed，有失败则 failed，其余 not_run。已执行测试须提供 evidence；build-only、跳过、未运行、0/0 不算通过，不能从文字或证据条数推算。
 - `delivery.state`：`uncommitted/committed/merged/released`，另有说明 `note`；与代码修复和验收分开。
 
-代码已修复、硬件/截图/人工验收未完成时仍显示“已在隔离 Worktree 修复”，这些剩余项只在技术信息记录，不阻断已修复。列表、详情和状态表单统一显示“验收状态：2/3项验证已通过”等单元测试计数，全部通过也显示；未知计数显示“验收状态：暂无单元测试结果”。后续验证事实更新，可沿用本 run/token/revision，以更高 reportSequence 提交完整新报告；同序号同内容幂等，同序号异内容或旧序号不能覆盖最新报告。SQLite 保存最新报告和同 run 最近 20 条审计；序号不是验证真实性证明。已接受旧回执只读展示原文，不推断或补造三项简述与验证记录，也不据此解锁已修复。
+代码已修复、硬件/截图/人工验收未完成时仍显示“已在隔离 Worktree 修复”，这些剩余项只在技术信息记录，不阻断已修复。修复详情和状态表单显示“验收状态：2/3项验证已通过”等单元测试计数，全部通过也显示；未知计数显示“验收状态：暂无单元测试结果”。后续验证事实更新，可沿用本 run/token/revision，以更高 reportSequence 提交完整新报告；同序号同内容幂等，同序号异内容或旧序号不能覆盖最新报告。SQLite 保存最新报告和同 run 最近 20 条审计；序号不是验证真实性证明。已接受旧回执只读展示原文，不推断或补造三项简述与验证记录，也不据此解锁已修复。
 
 已接纳的 v2 回执及原结果文件保留可读，但 validation.status 不代表单元测试通过，不能解锁完成。旧 run 的私有 v2 协议文件不会被自动改写；需要继续原会话时，须明确向 Agent 提供本节 v3 合同，保留原 run/token/revision/result 路径，以大于最新已接纳 reportSequence 的序号写完整 v3 报告（不修改协议或数据库）。新 v2 更新不接纳，不自动迁移或补造计数。
 

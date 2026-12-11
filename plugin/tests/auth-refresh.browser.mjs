@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
+import { AutoRepair } from '../src/auto-repair.ts'
 import { Workbench } from '../src/service.ts'
 import { safeFailure } from '../src/domain/model.ts'
 
@@ -33,6 +34,18 @@ const service = new Workbench({ store: vault, vault, protection: async () => tru
   if (path.endsWith('/items/graphql')) return Response.json({ data: { buckets: [{ tasks: [{ uuid: 'fixture-task', number: 1, name: '虚构缺陷：解锁后仍可读取', project: { uuid: 'project', name: '验证项目' }, issueType: { uuid: 'bug', name: '缺陷' }, status: { uuid: 'open', name: '待处理' } }], pageInfo: { hasNextPage: false, endCursor: '', unstable: false } }] } })
   throw Error('Unexpected fixture endpoint')
 } })
+const installedAgents = async () => ({ agents: [{ id: 'codex', name: 'Codex', preferred: true }] })
+// 认证旅程只读队列状态：使用真实队列投影，不启用或派发。
+const scheduler = new AutoRepair({
+  store: vault,
+  scopeContext: (team, signal, local) => service.autoRepairScopeContext(team, signal, local),
+  listContext: (team, scope) => service.repairListContext(team, undefined, scope),
+  installedAgents,
+  sessions: async () => ({ sessions: [], truncated: false }),
+  projects: async () => [],
+  launchState: async () => 'none',
+  dispatch: async () => assert.fail('认证旅程不得派发修复')
+})
 const browser = await chromium.launch({ headless: true, executablePath: process.env.ONES_BROWSER })
 try {
   const page = await browser.newPage({ viewport: { width: 900, height: 1000 } })
@@ -45,6 +58,8 @@ try {
       if (name === 'status') { statuses++; value = await service.status() }
       else if (name === 'bugs.list') value = await service.bugs(input.team, input.after)
       else if (name === 'bugs.projectFilter') value = { localProject: null, project: null }
+      else if (name === 'auto.status') value = await scheduler.status(input.team)
+      else if (name === 'auto.agents') value = await installedAgents()
       else throw Error('Unexpected request ' + name)
       return { output: { ok: true, value } }
     } catch (error) { return { output: { ok: false, error: safeFailure(error) } } }
@@ -75,6 +90,8 @@ try {
   await refresh().click()
   await page.locator('button.bug-item').waitFor()
   await badge('ONES 已认证').waitFor()
+  await page.locator('.auto-repair-badge').getByText('未启用', { exact: true }).waitFor()
+  await page.getByLabel('默认 Agent', { exact: true }).getByRole('option', { name: '跟随 Orca 默认（Codex）', exact: true }).waitFor({ state: 'attached' })
   assert.equal(await page.locator('.notice.danger').count(), 0)
   await page.screenshot({ path: join(output, 'auth-resumed-dark.png'), fullPage: true })
   // Temporary failure keeps credentials, disconnected UI can recover on next visibility event.
@@ -109,4 +126,4 @@ try {
   const evidence = { environment: 'Headless Chrome; production HTML + Workbench, fictional HTTP/vault; not physical lock/unlock or live ONES', checks: ['focus renews expired session and next bug read succeeds', 'visibility failure preserves vault and hides stale rows', 'next resume recovers without password', '401 synchronizes ONES badge and clears cache while Coho stays connected', 'disposed listeners do not send requests', '360px no horizontal overflow'], refreshes, pageErrors: errors, screenshots: ['auth-resumed-dark.png', 'auth-expired-light-360.png'] }
   await writeFile(join(output, 'auth-browser-evidence.json'), JSON.stringify(evidence, null, 2))
   console.log(JSON.stringify(evidence, null, 2))
-} finally { Date.now = realNow; await browser.close() }
+} finally { scheduler.stop(); Date.now = realNow; await browser.close() }
