@@ -2,10 +2,10 @@ import { AppError, id, requireThat, text, type Option, type Task } from './model
 
 /// 自动修复只处理明确可接管的缺陷状态；其它状态可能有人正在处理。
 export const AUTO_REPAIR_STATUSES = ['待处理', '重新打开'] as const
-export const AUTO_REPAIR_CONCURRENCY_MAX = 3
+export const AUTO_REPAIR_QUEUE_LIMIT = 100
+export const AUTO_REPAIR_CONCURRENCY_MAX = AUTO_REPAIR_QUEUE_LIMIT
 export const AUTO_REPAIR_INTERVAL_MIN = 30
 export const AUTO_REPAIR_INTERVAL_MAX = 300
-export const AUTO_REPAIR_QUEUE_LIMIT = 100
 
 export type AutoRepairMode = 'preview' | 'execute'
 export type AgentSessionState = 'working' | 'blocked' | 'waiting' | 'done'

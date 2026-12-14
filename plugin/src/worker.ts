@@ -47,6 +47,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const statusBar = async (status: AutoRepairStatus): Promise<void> => {
     const config = status.config
     const preview = config?.mode !== 'execute'
+    const capacityScope = config?.projectId === 'all' ? '本机' : '所选 Orca 项目'
     const text = status.accessWait
       ? status.accessWait === 'login' ? '自动修复 等待登录' : '自动修复 等待复查'
       : !config?.enabled
@@ -58,8 +59,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const tooltip = status.accessWait ? status.lastError : !config?.enabled
       ? config?.pausedReason || '自动修复队列未启用；打开 ONES 工作台设置。'
       : status.sessionsKnown
-        ? `正在执行 ${status.working} 个 Agent，上限 ${config.concurrency}；${preview ? '只读预览' : status.atCapacity ? '暂不派发' : '自动派发已启用'}。`
-        : preview ? '无法确认本机 Orca 正在执行的 Agent 数；只读预览。' : '无法确认本机 Orca 会话容量，暂停派发。'
+        ? `${capacityScope}正在执行 ${status.working} 个 Agent，上限 ${config.concurrency}；${preview ? '只读预览' : status.atCapacity ? '暂不派发' : '自动派发已启用'}。`
+        : preview ? `无法确认${capacityScope}正在执行的 Agent 数；只读预览。` : `无法确认${capacityScope}的 Agent 容量，暂不派发。`
     await orca.host.call('statusBar.update', { id: 'auto-repair', text, tone, tooltip }).catch(() => {})
   }
   autoRepair = new AutoRepair({
@@ -70,6 +71,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     projects: () => queueCli.projects(),
     installedAgents: () => queueCli.installedAgents(),
     sessions: () => cli.sessions(),
+    liveTerminalPane: handle => cli.liveTerminalPane(handle),
+    workspaceProject: id => queueCli.capacityProjectForWorkspace(id),
     store,
     onStatus: status => { void statusBar(status) },
     onAccessFailure: (stage, code) => { console.warn('[auto-repair] ONES access', { stage, code }) }

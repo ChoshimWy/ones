@@ -536,7 +536,10 @@ button.primary { background: var(--orca-primary); color: var(--orca-primary-fore
 .auto-repair-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .auto-repair-controls .field { padding: 0; gap: 4px; }
 .auto-repair-controls label { font-size: 12px; color: var(--orca-muted-foreground); }
-.auto-repair-controls select { height: 32px; padding: 0 8px; border-radius: 8px; background: var(--wb-surface); }
+.auto-repair-controls select,
+.auto-repair-controls input { height: 32px; padding: 0 8px; border-radius: 8px; background: var(--wb-surface); }
+.auto-repair-controls input[aria-invalid='true'] { border-color: var(--orca-destructive); }
+.auto-repair-limit-error { color: var(--orca-destructive); font-size: 12px; }
 .auto-repair-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .auto-repair-actions button { height: 32px; padding: 0 12px; border: 0; border-radius: 8px; font-size: 13px; font-weight: 500; background: var(--wb-surface); color: var(--orca-foreground); white-space: nowrap; }
 .auto-repair-actions button:hover:not(:disabled) { background: var(--wb-surface-strong); color: var(--orca-foreground); }

@@ -21,8 +21,8 @@ type RestartPlan = { parent: RepairRecord; fingerprint: string; observation: Awa
 export type AutomaticRepairGuard = {
   agentId: string | null
   check(): void
-  beforeStart(): Promise<void>
-  beforeLaunch(): Promise<void>
+  beforeStart(projectId: string): Promise<void>
+  beforeLaunch(projectId: string): Promise<void>
 }
 type Plan = { restart?: RestartPlan; detailId: string; scope: string; taskId: string; source: Option; mapping: MappingResult; projects: Option[]; expires: number }
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -306,7 +306,7 @@ export class RepairWorkflow {
     if (automatic) {
       requireThat(await this.selectAutomaticAgent(target, automatic.agentId) === input.agent, 'scope', '自动修复所选 Agent 已变化。')
       automatic.check()
-      await automatic.beforeStart()
+      await automatic.beforeStart(target.projectId)
       await this.ensureRoot()
       automatic.check()
     }
@@ -396,7 +396,7 @@ export class RepairWorkflow {
         // 收集期间可能被转派或修改；发送前最后核对数据，再由队列确认启动容量。
         await source.validate()
         automatic.check()
-        await automatic.beforeLaunch()
+        await automatic.beforeLaunch(currentTarget.projectId)
       }
       source.check()
       attempted = true

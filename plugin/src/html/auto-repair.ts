@@ -7,7 +7,7 @@ import {
 } from '../domain/auto-repair.ts'
 import type { InstalledAgents } from '../adapters/orca-cli.ts'
 import type { Option } from '../domain/model.ts'
-import { button, el, message, notice, request, select } from './dom.ts'
+import { button, el, input, message, notice, request, select } from './dom.ts'
 
 export type AutoRepairContext = {
   team: string
@@ -17,11 +17,12 @@ export type AutoRepairContext = {
   projectName: string
 }
 
-type LocalChoice = Pick<AutoRepairConfig, 'projectId' | 'projectName' | 'concurrency' | 'intervalSeconds' | 'agentId'>
+type LocalChoice = Pick<AutoRepairConfig, 'projectId' | 'projectName' | 'intervalSeconds' | 'agentId'> & { concurrency: string }
+const validConcurrency = (value: string) => /^[1-9]\d*$/.test(value) && Number(value) <= AUTO_REPAIR_CONCURRENCY_MAX
 const defaults = (context: AutoRepairContext): LocalChoice => ({
   projectId: context.projectId,
   projectName: context.projectName,
-  concurrency: 3,
+  concurrency: '3',
   intervalSeconds: 60,
   agentId: null
 })
@@ -148,7 +149,7 @@ export class AutoRepairView {
       this.local = {
         projectId: data.config.projectId,
         projectName: data.config.projectName,
-        concurrency: data.config.concurrency,
+        concurrency: String(data.config.concurrency),
         intervalSeconds: data.config.intervalSeconds,
         agentId: data.config.agentId
       }
@@ -180,12 +181,12 @@ export class AutoRepairView {
   }
 
   private configure(enabled: boolean, mode: AutoRepairConfig['mode'] = this.config()?.mode ?? 'preview'): void {
-    if (!this.context.team) return
+    if (!this.context.team || !validConcurrency(this.local.concurrency)) return
     void this.run(signal => request<AutoRepairStatus>('auto.configure', {
       team: this.context.team,
       projectId: this.local.projectId,
       projectName: this.local.projectId === 'all' ? '' : this.local.projectName,
-      concurrency: this.local.concurrency,
+      concurrency: Number(this.local.concurrency),
       intervalSeconds: this.local.intervalSeconds,
       agentId: this.local.agentId,
       enabled, mode
@@ -222,18 +223,20 @@ export class AutoRepairView {
     if (this.disposed) return
     const active = document.activeElement
     const focusId = active instanceof HTMLElement ? active.id : ''
+    const selection = active instanceof HTMLInputElement && this.element.contains(active)
+      ? [active.selectionStart, active.selectionEnd] as const : null
     const data = this.data
     const config = data?.teamMismatch ? null : this.config()
     const enabled = config?.enabled === true
     const teamReady = !!this.context.team && this.context.connected
     const working = data?.sessionsKnown ? data.working : '—'
-    const limit = config?.concurrency ?? this.local.concurrency
+    const limit = config?.concurrency ?? 3
     const stat = (value: string, label: string, dim = false) =>
       el('div', dim ? 'auto-repair-metric is-dim' : 'auto-repair-metric',
         el('strong', '', value), el('span', '', label))
     // 四项固定指标；缺数据时保留占位，不用 0 冒充已知。
     const stats = el('div', 'auto-repair-stats',
-      stat(`${working} / ${limit}`, '执行中'),
+      stat(`${working} / ${limit}`, config && config.projectId !== 'all' ? '项目执行中' : '总执行中'),
       stat(data && !data.accessWait ? String(data.queued) : '—', '排队'),
       stat(data && !data.accessWait ? String(data.skipped) : '—', '已跳过'),
       stat(!data?.accessWait && (data?.coverage === 'reconciled' || data?.coverage === 'incomplete' || data?.coverage === 'stale')
@@ -261,13 +264,23 @@ export class AutoRepairView {
       this.busy || !teamReady
     )
     projectField.classList.add('auto-repair-field')
-    const concurrencyField = select(
+    const invalidLimit = !validConcurrency(this.local.concurrency)
+    const concurrencyField = input(
       '自动修复并发',
-      String(this.local.concurrency),
-      Array.from({ length: AUTO_REPAIR_CONCURRENCY_MAX }, (_, index) => ({ value: String(index + 1), label: `${index + 1} 个` })),
-      value => this.change(() => { this.local.concurrency = Number(value) }),
-      this.busy || !teamReady
+      this.local.concurrency,
+      value => this.change(() => { this.local.concurrency = value }),
+      { disabled: this.busy || !teamReady }
     )
+    const limitInput = concurrencyField.querySelector('input')!
+    limitInput.inputMode = 'numeric'
+    limitInput.placeholder = `1–${AUTO_REPAIR_CONCURRENCY_MAX}`
+    limitInput.setAttribute('aria-invalid', String(invalidLimit))
+    if (invalidLimit) {
+      const error = el('span', 'auto-repair-limit-error', `请输入 1–${AUTO_REPAIR_CONCURRENCY_MAX} 的整数`)
+      error.id = 'auto-repair-limit-error'
+      limitInput.setAttribute('aria-describedby', error.id)
+      concurrencyField.append(error)
+    }
     const intervals = [30, 60, 120, 300].filter(value => value >= AUTO_REPAIR_INTERVAL_MIN && value <= AUTO_REPAIR_INTERVAL_MAX)
     const intervalField = select(
       '自动修复间隔',
@@ -296,13 +309,13 @@ export class AutoRepairView {
     const controls = el('div', 'auto-repair-controls', projectField, agentField, concurrencyField, intervalField)
     const actions = el('div', 'auto-repair-actions',
       !data?.accessWait && (!enabled || config?.mode !== 'execute')
-        ? button('启用自动修复', () => this.configure(true, 'execute'), this.busy || !teamReady || this.agentsFailed || missingAgent || (!agentId && !preferred), 'is-primary')
+        ? button('启用自动修复', () => this.configure(true, 'execute'), invalidLimit || this.busy || !teamReady || this.agentsFailed || missingAgent || (!agentId && !preferred), 'is-primary')
         : null,
       enabled || data?.canPause
         ? button('暂停自动修复', () => this.pause(), this.busy, 'is-primary')
-        : button('启用预览', () => this.configure(true, 'preview'), this.busy || !teamReady, 'is-ghost'),
+        : button('启用预览', () => this.configure(true, 'preview'), invalidLimit || this.busy || !teamReady, 'is-ghost'),
       config && this.dirty
-        ? button(enabled && config.mode === 'execute' ? '应用并按新设置派发' : '应用设置', () => this.configure(enabled), this.busy || !teamReady, 'is-ghost')
+        ? button(enabled && config.mode === 'execute' ? '应用并按新设置派发' : '应用设置', () => this.configure(enabled), invalidLimit || this.busy || !teamReady, 'is-ghost')
         : null,
       data?.pauseUnsaved ? button('重试保存暂停状态', () => this.pause(), this.busy, 'is-ghost') : null,
       !enabled && data?.capacityHold
@@ -346,8 +359,11 @@ export class AutoRepairView {
       ...messages,
       this.renderItems(data)
     )
-    if (focusId && this.element.querySelector(`#${CSS.escape(focusId)}`))
-      document.getElementById(focusId)?.focus({ preventScroll: true })
+    const focused = focusId && this.element.querySelector<HTMLElement>(`#${CSS.escape(focusId)}`)
+    if (focused) {
+      focused.focus({ preventScroll: true })
+      if (focused instanceof HTMLInputElement && selection) focused.setSelectionRange(...selection)
+    }
   }
 
   private renderItems(data: AutoRepairStatus | undefined): HTMLElement {

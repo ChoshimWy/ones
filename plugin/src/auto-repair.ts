@@ -1,24 +1,22 @@
 import {
   AUTO_REPAIR_QUEUE_LIMIT,
   AutoRepairAccessError,
-  agentState,
   autoRepairItem,
   configureInput,
   inAutoRepairScope,
   limitAutoRepairQueue,
   readAutoRepairConfig,
   sessionCounts,
-  type AgentSessionState,
   type AutoRepairConfig,
   type AutoRepairAccessStage,
   type AutoRepairConfigureInput,
   type AutoRepairItem,
   type AutoRepairStatus
 } from './domain/auto-repair.ts'
-import { projectMappingKey, resolveProjectMapping } from './domain/project-mapping.ts'
+import { projectMappingKey, resolveProjectMapping, type ProjectMapping } from './domain/project-mapping.ts'
 import { AppError, requireThat, type Option, type Task, type TaskPage } from './domain/model.ts'
 import { AutoCapacity } from './auto-capacity.ts'
-import type { InstalledAgents, LaunchReceipt } from './adapters/orca-cli.ts'
+import type { InstalledAgents, LaunchReceipt, SessionRow, TerminalPane } from './adapters/orca-cli.ts'
 
 export const AUTO_REPAIR_CONFIG_KEY = 'auto-repair.authorization.v1'
 const FULL_SCAN_INTERVAL = 10 * 60 * 1000
@@ -30,15 +28,15 @@ const BYTE_LIMIT = 8 * 1024 * 1024
 type ScopeContext = { scope: string; check(): void }
 type ListContext = ScopeContext & { readPage(after: string): Promise<TaskPage> }
 export type PreviewLaunchState = 'none' | 'recorded' | 'failed' | 'unknown'
-type Sessions = { state: AgentSessionState; orcaSessionId?: string }[]
+type Sessions = SessionRow[]
 
 export type AutoDispatchInput = {
   config: AutoRepairConfig
   scope: string
   task: Task
   check(): void
-  beforeStart(): Promise<void>
-  beforeLaunch(): Promise<void>
+  beforeStart(projectId: string): Promise<void>
+  beforeLaunch(projectId: string): Promise<void>
 }
 
 export type AutoRepairDependencies = {
@@ -49,6 +47,8 @@ export type AutoRepairDependencies = {
   projects(): Promise<Option[]>
   installedAgents(): Promise<InstalledAgents>
   sessions(): Promise<{ sessions: Sessions; truncated: boolean }>
+  liveTerminalPane?(handle: string): Promise<TerminalPane | undefined>
+  workspaceProject?(worktreeId: string): Promise<string | null>
   store: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> }
   now?: () => number
   onStatus?(status: AutoRepairStatus): void
@@ -56,12 +56,14 @@ export type AutoRepairDependencies = {
 }
 
 type Authorization = { config: AutoRepairConfig; scope: string; revoked: boolean }
+type SessionView = { sessions: Sessions | null; error: string }
 type ScanResult = {
   tasks: Map<string, Task>
   items: AutoRepairItem[]
   lastScanAt: number
   lastFullScanAt: number | null
   incomplete: boolean
+  sourceProject?: Option
 }
 
 const launchReasons = {
@@ -87,14 +89,14 @@ export class AutoRepair {
   /// 等待会话核对不等于撤销；只在完整新读取后解除。
   private accessWait?: AutoRepairStatus['accessWait']
   private projectsAvailable = true
-  private sessionsError = ''
-  private sessionsCache?: { at: number; sessions: Sessions }
-  private sessionsFlight?: Promise<Sessions | null>
+  private sessionsCache?: { current: Authorization | undefined; at: number; view: SessionView }
+  private sessionsFlight?: { current: Authorization | undefined; promise: Promise<SessionView> }
 
   private capacity: AutoCapacity
 
   constructor(private deps: AutoRepairDependencies) {
-    this.capacity = new AutoCapacity(deps.store, () => deps.sessions())
+    this.capacity = new AutoCapacity(deps.store, () => deps.sessions(),
+      async handle => deps.liveTerminalPane?.(handle), async id => deps.workspaceProject?.(id))
   }
 
   private now(): number {
@@ -295,7 +297,7 @@ export class AutoRepair {
     const current = this.authorization
     const teamMismatch = !!team && !!current && team !== current.config.team
     const capacityHold = current?.config.mode === 'execute' && !this.activeScan ? await this.capacity.token() : undefined
-    const sessions = await this.readSessions()
+    const sessionView = teamMismatch ? { sessions: null, error: '' } : await this.readSessions(current)
     // 最后核对账号，避免慢速会话查询期间切换账户后仍返回之前的 Bug。
     const access = !!team && !!current && !teamMismatch && await this.checkAccess(current)
     let visible = !!access && this.isCurrent(current)
@@ -308,6 +310,7 @@ export class AutoRepair {
     const config = internal ? latest?.config ?? null : visible && latest === current ? current?.config ?? null : null
     const accessWait = related && latest.config.enabled ? this.accessWait : undefined
     const items = snapshot?.items ?? []
+    const sessions = latest === current && (!current || visible || internal) ? sessionView.sessions : null
     const counts = sessionCounts(sessions ?? [])
     return {
       mode: config?.mode ?? 'preview',
@@ -330,7 +333,7 @@ export class AutoRepair {
       lastScanAt: snapshot?.lastScanAt ?? null,
       lastFullScanAt: snapshot?.lastFullScanAt ?? null,
       lastError: related && latest.revoked ? [latest.config.pausedReason, this.lastError].filter(Boolean).join(' ')
-        : accessWait || visible || internal ? this.lastError || this.sessionsError : '',
+        : accessWait || visible || internal ? this.lastError || sessionView.error : '',
       cliAvailable: this.projectsAvailable && sessions !== null,
       teamMismatch
     }
@@ -350,6 +353,7 @@ export class AutoRepair {
 
   private clearResult(): void {
     this.result = undefined
+    this.invalidateSessions()
     this.deferred.clear()
     this.lastFullAttemptAt = undefined
     this.lastError = ''
@@ -425,6 +429,8 @@ export class AutoRepair {
     const ordered = [...tasks.values()].sort((a, b) => a.number - b.number || a.id.localeCompare(b.id))
     const saturated = ordered.length > ITEM_LIMIT
     const retained = ordered.slice(0, ITEM_LIMIT)
+    const sourceProject = config.projectId === 'all' ? undefined
+      : ([...page.tasks.values()].find(task => task.project.id === config.projectId)?.project ?? this.result?.sourceProject)
     const items = await this.evaluate(scope, projects, retained, current)
     if (!this.isCurrent(current)) return
     context.check()
@@ -434,23 +440,33 @@ export class AutoRepair {
       items,
       lastScanAt: now,
       lastFullScanAt: reconciled ? now : this.result?.lastFullScanAt ?? null,
-      incomplete: saturated || (!reconciled && (full || this.result?.incomplete !== false))
+      incomplete: saturated || (!reconciled && (full || this.result?.incomplete !== false)),
+      ...(sourceProject ? { sourceProject } : {})
     }
+    this.invalidateSessions()
     if (full) this.lastFullAttemptAt = now
     this.scanFailed = false
     this.accessWait = undefined
     this.lastError = page.warning
-    if (config.mode === 'execute') await this.dispatchQueued(current, context, tasks, items)
+    if (config.mode === 'execute') await this.dispatchQueued(current, context, tasks, items, projects)
   }
 
-  private async dispatchQueued(current: Authorization, context: ScopeContext, tasks: Map<string, Task>, items: AutoRepairItem[]) {
+  private async dispatchQueued(current: Authorization, context: ScopeContext, tasks: Map<string, Task>, items: AutoRepairItem[], projects: Option[]) {
     const check = () => {
       requireThat(this.isCurrent(current) && current.config.enabled && !current.revoked, 'stale', '自动修复已暂停或授权已变化。')
       context.check()
     }
     const limit = current.config.concurrency
+    let projectId: string | null
+    try { projectId = await this.capacityProject(current, projects) }
+    catch (error) {
+      if (this.isCurrent(current)) this.lastError = failure(error, '无法核实自动修复项目映射，暂不派发。')
+      return
+    }
+    const checkProject = (actualProjectId: string) => requireThat(projectId === null || actualProjectId === projectId,
+      'capacity', '自动修复目标项目与容量检查范围不一致，等待下次检查。')
     const hasRoom = async () => {
-      try { await this.capacity.check(limit); return true }
+      try { await this.capacity.check(limit, projectId); return true }
       catch (error) {
         if (this.isCurrent(current)) this.lastError = failure(error, '无法核实本机 Agent 容量，未派发。')
         return false
@@ -470,26 +486,30 @@ export class AutoRepair {
       try {
         const receipt = await this.deps.dispatch({
           config: current.config, scope: current.scope, task: tasks.get(item.taskId)!, check,
-          beforeStart: async () => {
+          beforeStart: async actualProjectId => {
             check()
-            await this.capacity.check(limit)
+            checkProject(actualProjectId)
+            await this.capacity.check(limit, projectId)
             check()
             token = await this.capacity.reserve()
             check()
           },
-          beforeLaunch: async () => {
+          beforeLaunch: async actualProjectId => {
             requireThat(token, 'storage', '自动派发尚未预留容量。')
-            await this.capacity.check(limit, token)
+            checkProject(actualProjectId)
+            await this.capacity.check(limit, projectId, token)
             check()
             mayHaveLaunched = true
           }
         })
         requireThat(token && mayHaveLaunched, 'pending', '已有执行记录，未再次派发。')
-        await this.capacity.record(token, receipt)
+        const canReconcile = await this.capacity.record(token, receipt)
         launched++
         item.state = receipt.state === 'unknown' ? 'skipped' : 'dispatched'
-        item.reason = receipt.state === 'sent' ? '已发送给 Agent' : receipt.state === 'terminal' ? '已启动终端，需核对会话' : '启动结果待核对'
-        if (receipt.state !== 'sent' || !await hasRoom()) break
+        item.reason = receipt.state === 'sent' ? '已发送给 Agent'
+          : receipt.state === 'terminal' ? canReconcile ? '已启动终端' : '已启动终端，需核对会话'
+          : '启动结果待核对'
+        if (!canReconcile || !await hasRoom()) break
       } catch (error) {
         // 未进入 CLI 启动边界，可释放容量；按 Bug 的失败/防重记录仍由原账本负责。
         if (token && !mayHaveLaunched) await this.capacity.acknowledge(token)
@@ -506,7 +526,7 @@ export class AutoRepair {
         if (!token) this.deferred.set(item.taskId, { until: this.now() + FULL_SCAN_INTERVAL, reason: item.reason })
         if (mayHaveLaunched) break
       } finally {
-        this.sessionsCache = undefined
+        this.invalidateSessions()
       }
     }
   }
@@ -554,12 +574,7 @@ export class AutoRepair {
       }
       let mapped = mappings.get(task.project.id)
       if (mapped === undefined) {
-        const raw = await this.deps.store.get(projectMappingKey(scope, task.project.id))
-        const value = raw as { sourceProjectId?: unknown; targetProjectId?: unknown } | null | undefined
-        const saved = value?.sourceProjectId === task.project.id && typeof value.targetProjectId === 'string'
-          ? { sourceProjectId: task.project.id, targetProjectId: value.targetProjectId }
-          : undefined
-        mapped = resolveProjectMapping(task.project, projects, saved).kind === 'mapped'
+        mapped = (await this.mappedProject(scope, task.project, projects)) !== null
         mappings.set(task.project.id, mapped)
       }
       if (mapped) queued++
@@ -569,22 +584,50 @@ export class AutoRepair {
     return limitAutoRepairQueue(items)
   }
 
-  private async readSessions(): Promise<Sessions | null> {
-    if (this.sessionsCache && this.now() - this.sessionsCache.at < SESSION_CACHE_TTL) return this.sessionsCache.sessions
-    this.sessionsFlight ??= (async () => {
+  private async mappedProject(scope: string, source: Option, projects: Option[]): Promise<string | null> {
+    const saved = await this.deps.store.get(projectMappingKey(scope, source.id)) as ProjectMapping | null
+    const mapping = resolveProjectMapping(source, projects, saved ?? undefined)
+    return mapping.kind === 'mapped' ? mapping.project.id : null
+  }
+
+  private async capacityProject(current?: Authorization, projects?: Option[]): Promise<string | null> {
+    if (!current || current.config.projectId === 'all') return null
+    const { projectId, projectName } = current.config
+    const source = this.result?.sourceProject?.id === projectId ? this.result.sourceProject : { id: projectId, name: projectName }
+    const mapped = await this.mappedProject(current.scope, source, projects ?? await this.deps.projects())
+    requireThat(mapped, 'capacity', '所选 ONES 项目没有唯一可靠的 Orca 映射，无法核对 Agent 容量。')
+    return mapped
+  }
+
+  private invalidateSessions(): void {
+    this.sessionsCache = undefined
+    this.sessionsFlight = undefined
+  }
+
+  /// 面板同一授权共享短快照；派发闸口永远重新读取，旧请求不覆盖新配置。
+  private async readSessions(current?: Authorization): Promise<SessionView> {
+    const cached = this.sessionsCache
+    if (cached && cached.current === current && this.now() - cached.at < SESSION_CACHE_TTL) return cached.view
+    const flight = this.sessionsFlight
+    if (flight && flight.current === current) return flight.promise
+    const promise = (async (): Promise<SessionView> => {
       try {
+        const projectId = await this.capacityProject(current)
         const result = await this.deps.sessions()
         requireThat(!result.truncated, 'partial', 'Orca Agent 会话列表不完整。')
-        const sessions = result.sessions.map(session => ({ state: agentState(session.state) }))
-        this.sessionsError = ''
-        this.sessionsCache = { at: this.now(), sessions }
-        return sessions
+        return { sessions: await this.capacity.forProject(result.sessions, projectId), error: '' }
       } catch (error) {
-        this.sessionsError = failure(error, '未能读取 Orca 会话；请确认 Orca 正在运行。')
-        return null
+        return { sessions: null, error: failure(error, '未能读取 Orca 会话；请确认 Orca 正在运行。') }
       }
-    })().finally(() => { this.sessionsFlight = undefined })
-    return this.sessionsFlight
+    })().then(view => {
+      if (this.sessionsFlight?.promise === promise) {
+        this.sessionsFlight = undefined
+        if (this.authorization === current) this.sessionsCache = { at: this.now(), current, view }
+      }
+      return view
+    })
+    this.sessionsFlight = { current, promise }
+    return promise
   }
 }
 

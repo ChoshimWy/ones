@@ -48,7 +48,14 @@ test('auto repair config: fixed statuses, bounded concurrency and interval', () 
   assert.deepEqual(value.statuses, [...AUTO_REPAIR_STATUSES])
   assert.equal(value.mode, 'preview')
   assert.equal(value.enabled, true)
-  for (const concurrency of [0, 4, 2.5]) assert.throws(() => config({ concurrency }))
+  for (const concurrency of [1, 4, 12, 100]) {
+    const saved = config({ concurrency })
+    assert.equal(readAutoRepairConfig(saved)?.concurrency, concurrency)
+  }
+  for (const concurrency of [0, -1, 101, 2.5, NaN, Infinity]) {
+    assert.throws(() => config({ concurrency }))
+    assert.equal(readAutoRepairConfig({ ...value, concurrency }), null)
+  }
   for (const intervalSeconds of [29, 301, 60.5]) assert.throws(() => config({ intervalSeconds }))
   assert.throws(() => config({ team: '' }))
   assert.throws(() => config({ projectId: 'not valid!' }))

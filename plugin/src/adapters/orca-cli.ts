@@ -5,7 +5,8 @@ import { AppError, record, requireThat, text, type Option } from '../domain/mode
 import type { AgentSessionState } from '../domain/auto-repair.ts'
 
 export type SessionObservation = { state: 'running' | 'stopped' | 'unknown'; reason: string }
-export type SessionRow = { orcaSessionId: string; state: AgentSessionState; worktreeId: string; title?: string }
+export type TerminalPane = { worktreeId: string; paneKey: string }
+export type SessionRow = { orcaSessionId?: string; state: AgentSessionState; worktreeId?: string; terminalPane?: TerminalPane; title?: string }
 export type LocalTarget = { projectId: string; name: string; path: string; selector: string }
 export type AgentChoice = { id: string; name: string; preferred: boolean }
 export type InstalledAgents = { agents: AgentChoice[]; note?: string }
@@ -17,6 +18,15 @@ const agentFlag = (value: unknown) => {
   const agentId = text(value, 100)
   requireThat(/^[A-Za-z0-9_-]+$/.test(agentId), 'partial', 'Orca 返回的 Agent 标识格式无效。')
   return agentId
+}
+// Orca 列表与回执可能分别使用裸 ID 和带命名空间的 ID。
+export const orcaSessionKey = (id: string) => id.replace(/^orca_session_id:/, '')
+const terminalHandle = (value: unknown): value is string => typeof value === 'string' && /^term_[A-Za-z0-9_-]{1,200}$/.test(value)
+const panePart = (value: unknown): value is string => typeof value === 'string' && /^[^:\s]{1,500}$/.test(value)
+const terminalPane = (worktreeId: unknown, paneKey: unknown): TerminalPane | undefined => {
+  if (typeof worktreeId !== 'string' || !worktreeId.trim() || worktreeId.length > 6000 || typeof paneKey !== 'string') return
+  const parts = paneKey.split(':')
+  if (parts.length === 2 && parts.every(panePart)) return { worktreeId, paneKey }
 }
 export type CliRunner = (args: string[], cwd?: string) => Promise<Record<string, unknown>>
 // Pinned to the executable verified on this installation; never search PATH or invoke a shell.
@@ -51,9 +61,10 @@ export class OrcaCli {
   /// 后台读写全部固定本机环境，避免继承 Orca 配对环境而与本机会话计数不一致。
   locally(): OrcaCli {
     return new OrcaCli((args, cwd) => {
-      // sessions() 已显式指定本机；其余调用补齐本机环境。只检查命令选项，不能让正文充当选项。
+      // 只检查命令及选项位置，不能让正文充当选项。
       const options = args.slice(2)
-      const boundLocally = args[0] === 'agent' && args[1] === 'list' && options[0] === '--environment' && options[1] === 'local'
+      const boundLocally = (args[0] === 'agent' && args[1] === 'list' && options[0] === '--environment' && options[1] === 'local') ||
+        (args[0] === 'terminal' && args[1] === 'show' && options[0] === '--terminal' && options[2] === '--environment' && options[3] === 'local')
       return this.run(boundLocally ? args : [...args, '--environment', 'local'], cwd)
     })
   }
@@ -63,22 +74,45 @@ export class OrcaCli {
     requireThat(result.truncated === false, 'partial', 'Orca Agent 会话列表不完整。')
     requireThat(Array.isArray(result.agents), 'schema', 'Orca Agent 会话列表缺失。')
     const seen = new Set<string>()
+    const seenPanes = new Set<string>()
     const sessions = (result.agents as unknown[]).map(value => {
       const row = record(value)
-      const orcaSessionId = text(row.orcaSessionId, 1000)
-      requireThat(!seen.has(orcaSessionId), 'partial', 'Orca Agent 会话存在重复标识。')
-      seen.add(orcaSessionId)
+      requireThat(row.hostId === undefined || row.hostId === 'local', 'schema', 'Orca Agent 会话不属于本机。')
+      const pane = row.kind === 'terminal' && row.hostId === 'local' ? terminalPane(row.worktreeId, row.paneKey) : undefined
+      // 终端在首次上报前没有 Orca 会话 ID，但仍保留 Orca 报告的执行状态。
+      const orcaSessionId = row.orcaSessionId == null && pane ? undefined : text(row.orcaSessionId, 1000)
+      if (orcaSessionId !== undefined) {
+        const key = orcaSessionKey(orcaSessionId)
+        requireThat(key.trim(), 'schema', 'Orca Agent 会话标识格式无效。')
+        requireThat(!seen.has(key), 'partial', 'Orca Agent 会话存在重复标识。')
+        seen.add(key)
+      }
+      if (pane) {
+        const key = JSON.stringify([pane.worktreeId, pane.paneKey])
+        requireThat(!seenPanes.has(key), 'partial', 'Orca Agent 会话存在重复终端窗格。')
+        seenPanes.add(key)
+      }
       const rawState = row.state
       requireThat(rawState === 'working' || rawState === 'blocked' || rawState === 'waiting' || rawState === 'done', 'schema', 'Orca Agent 会话状态未知。')
       const state = rawState as AgentSessionState
       return {
-        orcaSessionId,
         state,
-        worktreeId: typeof row.worktreeId === 'string' ? row.worktreeId : '',
+        ...(typeof row.worktreeId === 'string' && row.worktreeId.trim() ? { worktreeId: row.worktreeId } : {}),
+        ...(orcaSessionId ? { orcaSessionId } : {}),
+        ...(pane ? { terminalPane: pane } : {}),
         ...(typeof row.title === 'string' && row.title ? { title: row.title.slice(0, 200) } : {})
       }
     })
     return { sessions, truncated: false }
+  }
+  /// 只用宿主给出的原句柄定位仍连接的本机终端，不用标题或 Agent 名猜测。
+  async liveTerminalPane(handle: string): Promise<TerminalPane | undefined> {
+    if (!terminalHandle(handle)) return
+    const result = await this.run(['terminal', 'show', '--terminal', handle, '--environment', 'local'])
+    const row = record(result.terminal)
+    if (row.handle !== handle || row.executionHostId !== 'local' || row.connected !== true || row.orphaned !== false ||
+      !panePart(row.tabId) || !panePart(row.leafId)) return
+    return terminalPane(row.worktreeId, `${row.tabId}:${row.leafId}`)
   }
   async sessionStatus(_receipt: LaunchReceipt): Promise<SessionObservation> {
     // Installed CLI exposes chat rename, not a session-ID-bound execution query.
@@ -128,6 +162,14 @@ export class OrcaCli {
     if (typeof workspace.projectId !== 'string') return null
     return (await this.projects()).find(p => p.id === workspace.projectId) ?? null
   }
+  /// 按 Agent 清单给出的工作区 ID 核实容量归属：无项目与查询失败不是同一结果。
+  async capacityProjectForWorkspace(worktreeId: string): Promise<string | null> {
+    const id = text(worktreeId, 6000)
+    const shown = await this.run(['worktree', 'show', '--worktree', `id:${id}`])
+    const workspace = record(shown.worktree)
+    requireThat(workspace.id === id && workspace.hostId === 'local', 'schema', 'Orca 未返回对应的本机工作区。')
+    return workspace.projectId == null ? null : text(workspace.projectId, 1000)
+  }
   async projectForTerminals(ids: string[]): Promise<Option | null> {
     if (!ids.length) return null
     // No --worktree means inventory, not the caller cwd. Discard output previews immediately.
@@ -165,7 +207,7 @@ export class OrcaCli {
     return this.run(['agent', 'launch', '--agent', agent, '--worktree', target.selector, '--prompt', prompt, ...(focus ? ['--focus'] : [])], target.path)
   }
 }
-export type LaunchReceipt = { state: 'sent' | 'unknown' | 'terminal'; sessionId?: string; handle?: string; surface?: 'chat' | 'terminal'; launchReason?: string }
+export type LaunchReceipt = { state: 'sent' | 'unknown' | 'terminal'; sessionId?: string; handle?: string; surface?: 'chat' | 'terminal'; launchReason?: string; terminalAccepted?: true }
 export function launchReceipt(result: Record<string, unknown>): LaunchReceipt {
   // agent launch returns AgentLaunchResult directly (worktree create nests it in launch).
   const launch = result.launch ? record(result.launch) : result
@@ -175,10 +217,15 @@ export function launchReceipt(result: Record<string, unknown>): LaunchReceipt {
   const mode = record(launch.receipt ?? {})
   const launchReason = typeof mode.reason === 'string' && /^[a-z_]{1,64}$/.test(mode.reason) ? mode.reason : undefined
   const reason = launchReason ? { launchReason } : {}
-  if (outcome.kind === 'terminal') return { state: 'terminal', surface: 'terminal', ...(handle ? { handle } : {}), ...reason }
+  const prompt = launch.prompt ? record(launch.prompt) : {}
+  if (outcome.kind === 'terminal') {
+    // 已交给新终端不是会话已确认；只允许这种回执后续按句柄核实容量。
+    const terminalAccepted = terminalHandle(handle) && mode.mode === 'terminal' && launchReason && launchReason !== 'reused_terminal' &&
+      prompt.delivery === 'submit' && prompt.outcome === 'handed-to-terminal' && !launch.warning && !launch.setupTrustMismatch
+    return { state: 'terminal', surface: 'terminal', ...(handle ? { handle } : {}), ...reason, ...(terminalAccepted ? { terminalAccepted: true } : {}) }
+  }
   requireThat(outcome.kind === 'structured', 'cli', '未取得聊天创建回执。')
   const sessionId = text(outcome.sessionId, 1000)
-  const prompt = launch.prompt ? record(launch.prompt) : {}
   return { state: prompt.outcome === 'journaled' && typeof prompt.messageId === 'string' && !launch.warning ? 'sent' : 'unknown',
     surface: 'chat', sessionId, ...(handle ? { handle } : {}), ...reason }
 }

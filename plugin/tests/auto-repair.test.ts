@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RepairWorkflow } from '../src/repair.ts'
 import { AutoRepair, AUTO_REPAIR_CONFIG_KEY, type AutoRepairDependencies, type PreviewLaunchState } from '../src/auto-repair.ts'
-import { OrcaCli } from '../src/adapters/orca-cli.ts'
+import { launchReceipt, OrcaCli } from '../src/adapters/orca-cli.ts'
 import { AutoRepairAccessError } from '../src/domain/auto-repair.ts'
 import { AppError, type Option, type Task, type TaskPage } from '../src/domain/model.ts'
+import { projectMappingKey } from '../src/domain/project-mapping.ts'
 
 const task = (id: string, number: number, project: Option, status = '待处理'): Task => ({
   id,
@@ -30,6 +31,7 @@ function harness(pages: TaskPage[], options: {
   scope?: string
   beforePage?: (after: string) => Promise<void>
   installedAgents?: AutoRepairDependencies['installedAgents']
+  orca?: OrcaCli
 } = {}) {
   const store = new Map<string, unknown>()
   let clock = 1_000_000
@@ -64,7 +66,9 @@ function harness(pages: TaskPage[], options: {
     launchState: async (scope: string, taskId: string) => options.launch?.(scope, taskId) ?? 'none' as const,
     projects: async () => projects,
     installedAgents: async () => options.installedAgents?.() ?? { agents: [{ id: 'codex', name: 'Codex', preferred: true }] },
-    sessions: async () => ({ sessions: options.sessions ?? [], truncated: options.truncated === true }),
+    sessions: async () => options.orca?.sessions() ?? { sessions: options.sessions ?? [], truncated: options.truncated === true },
+    liveTerminalPane: async (handle: string) => options.orca?.liveTerminalPane(handle),
+    workspaceProject: async (id: string) => options.orca ? options.orca.locally().capacityProjectForWorkspace(id) : null,
     store: {
       get: async (key: string) => store.get(key) ?? null,
       set: async (key: string, value: unknown) => {
@@ -379,6 +383,18 @@ test('auto repair: Orca adapter uses the local agent inventory and rejects parti
   await assert.rejects(partial.sessions(), /不完整/)
   const duplicate = new OrcaCli(async () => ({ agents: [agent, agent], truncated: false }))
   await assert.rejects(duplicate.sessions(), /重复标识/)
+  const alias = new OrcaCli(async () => ({ agents: [agent, { ...agent, orcaSessionId: 'fixture' }], truncated: false }))
+  await assert.rejects(alias.sessions(), /重复标识/)
+  const starting = { orcaSessionId: null, kind: 'terminal', hostId: 'local', worktreeId: 'fixture', paneKey: 'tab:leaf', state: 'working' }
+  const read = (agents: unknown[]) => new OrcaCli(async () => ({ agents, truncated: false })).sessions()
+  assert.deepEqual((await read([starting])).sessions, [{
+    state: 'working', worktreeId: 'fixture', terminalPane: { worktreeId: 'fixture', paneKey: 'tab:leaf' }
+  }])
+  await assert.rejects(read([starting, { ...starting, orcaSessionId: 'another' }]), /重复终端窗格/)
+  await assert.rejects(read([{ ...starting, kind: 'chat' }]), /必填字段/)
+  await assert.rejects(read([{ ...starting, paneKey: '' }]), /必填字段/)
+  await assert.rejects(read([{ ...starting, hostId: 'remote' }]), /不属于本机/)
+  await assert.rejects(read([{ ...starting, state: 'starting' }]), /会话状态未知/)
 })
 
 test('auto repair: restart ignores legacy snapshots and rebuilds the saved project from scratch', async () => {
@@ -513,6 +529,140 @@ async function settled(scheduler: AutoRepair) {
   assert.fail('dispatch did not settle')
 }
 
+const projectA = { id: 'ones-a', name: 'ONES A' }
+const projectB = { id: 'ones-b', name: 'ONES B' }
+const configureProject = (project: Option) => ({ projectId: project.id, projectName: project.name, concurrency: 2 })
+
+function projectCapacityFixture(dispatch?: AutoRepairDependencies['dispatch']) {
+  const agents: Record<string, unknown>[] = []
+  const workspaces = new Map<string, Record<string, unknown>>()
+  let truncated = false
+  const reads: string[] = []
+  const api = new OrcaCli(async args => {
+    if (args[0] === 'agent') return { agents, truncated }
+    const selector = args[3]!
+    assert.deepEqual(args, ['worktree', 'show', '--worktree', selector, '--environment', 'local'])
+    assert.ok(selector.startsWith('id:'))
+    const id = selector.slice(3)
+    reads.push(id)
+    return { worktree: workspaces.get(id) }
+  })
+  const seen: string[] = []
+  const fixture = harness([{ items: [task('a', 1, projectA), task('b', 2, projectB)], nextCursor: null }], {
+    orca: api,
+    projects: [{ id: 'orca-a', name: 'Different A Name' }, { id: 'orca-b', name: 'Different B Name' }],
+    launch: async (_, id) => seen.includes(id) ? 'recorded' : 'none',
+    dispatch: dispatch ?? (async input => {
+      const target = input.task.project.id === projectA.id ? 'orca-a' : 'orca-b'
+      await input.beforeStart(target)
+      await input.beforeLaunch(target)
+      seen.push(input.task.id)
+      const sessionId = 'launched-' + input.task.id
+      agents.push({ orcaSessionId: sessionId, worktreeId: 'workspace-' + target, state: 'working', hostId: 'local' })
+      return { state: 'sent', sessionId }
+    })
+  })
+  for (const [source, target] of [[projectA, 'orca-a'], [projectB, 'orca-b']] as const) {
+    fixture.store.set(projectMappingKey('scope', source.id), { sourceProjectId: source.id, targetProjectId: target })
+    const id = 'workspace-' + target
+    workspaces.set(id, { id, hostId: 'local', projectId: target })
+  }
+  return { ...fixture, agents, workspaces, seen, reads, truncate: () => { truncated = true } }
+}
+
+test('execute: project capacity counts same-project worktrees and ignores other projects', async () => {
+  const { scheduler, advance, agents, workspaces, seen, reads } = projectCapacityFixture()
+  const id = 'other-branch-in-a'
+  workspaces.set(id, { id, hostId: 'local', projectId: 'orca-a' })
+  workspaces.set('folder:loose', { id: 'folder:loose', hostId: 'local' })
+  agents.push(
+    { orcaSessionId: 'manual-a', worktreeId: id, state: 'working' },
+    { orcaSessionId: 'manual-b', worktreeId: 'workspace-orca-b', state: 'working' },
+    { orcaSessionId: 'manual-b-2', worktreeId: 'workspace-orca-b', state: 'working' },
+    { orcaSessionId: 'manual-b-3', worktreeId: 'workspace-orca-b', state: 'working' },
+    { orcaSessionId: 'unassigned', worktreeId: 'folder:loose', state: 'working' },
+    { orcaSessionId: 'finished', worktreeId: 'no-longer-present', state: 'done' }
+  )
+  try {
+    await enable(scheduler, { ...configureProject(projectA), mode: 'execute' })
+    const status = await settled(scheduler)
+    assert.deepEqual(seen, ['a'])
+    assert.equal(status.working, 2)
+    assert.equal(status.atCapacity, true)
+    assert.ok(!reads.includes('no-longer-present'))
+    advance(11_000)
+    reads.length = 0
+    await Promise.all([scheduler.status('team'), scheduler.status('team')])
+    assert.deepEqual(reads.sort(), [id, 'folder:loose', 'workspace-orca-a', 'workspace-orca-b'].sort())
+    await enable(scheduler, { ...configureProject(projectB), mode: 'execute' })
+    const switched = await settled(scheduler)
+    assert.equal(switched.working, 3)
+    assert.equal(switched.atCapacity, true)
+    assert.equal(switched.items.find(item => item.taskId === 'b')?.state, 'queued')
+    assert.deepEqual(seen, ['a'])
+    reads.length = 0
+    const global = await enable(scheduler, { concurrency: 2 })
+    assert.equal(global.working, 6)
+    assert.equal(global.atCapacity, true)
+    assert.deepEqual(reads, [])
+  } finally { scheduler.stop() }
+})
+
+test('execute: project capacity treats incomplete inventory and unverified ownership as unknown', async () => {
+  for (const kind of ['truncated', 'missing-id', 'missing-workspace', 'wrong-owner', 'wrong-id']) {
+    const { scheduler, agents, workspaces, seen, truncate } = projectCapacityFixture()
+    const id = 'unknown-workspace'
+    agents.push({ orcaSessionId: 'active', worktreeId: kind === 'missing-id' ? undefined : id, state: 'working' })
+    if (kind === 'truncated') truncate()
+    if (kind === 'wrong-owner') workspaces.set(id, { id, hostId: 'remote', projectId: 'orca-b' })
+    if (kind === 'wrong-id') workspaces.set(id, { id: 'other', hostId: 'local', projectId: 'orca-b' })
+    try {
+      await enable(scheduler, { ...configureProject(projectA), mode: 'execute' })
+      const status = await settled(scheduler)
+      assert.equal(status.sessionsKnown, false)
+      assert.equal(status.atCapacity, false)
+      assert.equal(status.queued, 1)
+      assert.match(status.lastError, /清单|列表|工作区/)
+      assert.deepEqual(seen, [])
+    } finally { scheduler.stop() }
+  }
+})
+
+test('execute: project capacity refuses a changed launch target at either write gate', async () => {
+  for (const changedAt of ['start', 'launch']) {
+    let writes = 0
+    let launched = 0
+    const { scheduler } = projectCapacityFixture(async input => {
+      await input.beforeStart(changedAt === 'start' ? 'orca-b' : 'orca-a')
+      writes++
+      await input.beforeLaunch('orca-b')
+      launched++
+      return { state: 'sent', sessionId: 'unexpected' }
+    })
+    try {
+      await enable(scheduler, { ...configureProject(projectA), mode: 'execute' })
+      const status = await settled(scheduler)
+      assert.equal(writes, changedAt === 'start' ? 0 : 1)
+      assert.equal(launched, 0)
+      assert.equal(status.capacityHold, undefined)
+      assert.match(status.lastError || status.items[0]!.reason, /范围不一致/)
+    } finally { scheduler.stop() }
+  }
+})
+
+test('execute: project capacity reconciles a prior launch in another project using the full inventory', async () => {
+  const { scheduler, agents, store, seen } = projectCapacityFixture()
+  agents.push({ orcaSessionId: 'prior', worktreeId: 'workspace-orca-b', state: 'working' })
+  store.set('auto-repair.capacity.v1', { token: 'prior', sessionId: 'prior' })
+  try {
+    await enable(scheduler, { ...configureProject(projectA), mode: 'execute' })
+    const status = await settled(scheduler)
+    assert.deepEqual(seen, ['a'])
+    assert.equal(status.working, 1)
+    assert.equal(status.capacityHold, undefined)
+  } finally { scheduler.stop() }
+})
+
 test('execute requires explicit mode; fills fresh working slots and does not relaunch after restart', async () => {
   const source = { id: 'p', name: 'Sidus Link Pro' }
   const seen: string[] = []
@@ -521,8 +671,8 @@ test('execute requires explicit mode; fills fresh working slots and does not rel
     sessions,
     launch: async (_, id) => seen.includes(id) ? 'recorded' : 'none',
     dispatch: async input => {
-      await input.beforeStart()
-      await input.beforeLaunch()
+      await input.beforeStart('local')
+      await input.beforeLaunch('local')
       seen.push(input.task.id)
       sessions.push({ orcaSessionId: 'orca_session_id:' + input.task.id, state: 'working' })
       return { state: 'sent', sessionId: input.task.id }
@@ -546,13 +696,167 @@ test('execute requires explicit mode; fills fresh working slots and does not rel
   } finally { next.stop() }
 })
 
+const terminalLaunch = {
+  outcome: { kind: 'terminal', handle: 'term_fixture' },
+  receipt: { mode: 'terminal', reason: 'user_default' },
+  prompt: { delivery: 'submit', outcome: 'handed-to-terminal' }
+}
+const liveTerminal = { handle: 'term_fixture', executionHostId: 'local', orphaned: false, connected: true,
+  worktreeId: 'workspace', tabId: 'tab', leafId: 'leaf' }
+const terminalAgent = { kind: 'terminal', hostId: 'local', worktreeId: 'workspace', paneKey: 'tab:leaf', state: 'working', orcaSessionId: 'session-a' }
+
+test('execute: terminal receipt can reconcile only an unambiguous prompt handoff to a new terminal', () => {
+  assert.equal(launchReceipt(terminalLaunch).terminalAccepted, true)
+  for (const result of [
+    { ...terminalLaunch, receipt: { ...terminalLaunch.receipt, reason: 'reused_terminal' } },
+    { ...terminalLaunch, outcome: { kind: 'terminal' } },
+    { ...terminalLaunch, prompt: { ...terminalLaunch.prompt, outcome: 'unconfirmed' } },
+    { ...terminalLaunch, prompt: { ...terminalLaunch.prompt, outcome: 'not-delivered' } },
+    { ...terminalLaunch, warning: 'partial' }
+  ]) {
+    const receipt = launchReceipt(result)
+    assert.equal(receipt.state, 'terminal')
+    assert.equal(receipt.terminalAccepted, undefined)
+  }
+})
+
+function terminalHarness(observe: (seen: readonly string[], command: 'terminal' | 'sessions') =>
+  { terminal: unknown; agents: unknown[]; truncated?: boolean }, launch = terminalLaunch) {
+  const seen: string[] = []
+  let terminalReads = 0
+  const cli = new OrcaCli(async args => {
+    const snapshot = observe(seen, args[0] === 'terminal' ? 'terminal' : 'sessions')
+    if (args[0] === 'terminal') {
+      assert.deepEqual(args, ['terminal', 'show', '--terminal', 'term_fixture', '--environment', 'local'])
+      terminalReads++
+      return { terminal: snapshot.terminal }
+    }
+    assert.deepEqual(args, ['agent', 'list', '--environment', 'local'])
+    return { agents: snapshot.agents, truncated: snapshot.truncated === true }
+  })
+  const source = { id: 'p', name: 'Sidus Link Pro' }
+  return {
+    ...harness([{ items: [task('a', 1, source), task('b', 2, source)], nextCursor: null }], {
+      orca: cli,
+      launch: async (_, id) => seen.includes(id) ? 'recorded' : 'none',
+      dispatch: async input => {
+        await input.beforeStart('local')
+        await input.beforeLaunch('local')
+        seen.push(input.task.id)
+        return input.task.id === 'a' ? launchReceipt(launch) : { state: 'sent', sessionId: 'session-b' }
+      }
+    }),
+    seen,
+    terminalReads: () => terminalReads
+  }
+}
+
+test('execute: terminal match fills a free slot in the same round', async () => {
+  const { scheduler, seen } = terminalHarness(seen => ({ terminal: liveTerminal,
+    agents: seen.length === 0 ? [] : seen.length === 1 ? [terminalAgent] : [
+      terminalAgent, { kind: 'chat', state: 'working', orcaSessionId: 'session-b' }
+    ] }))
+  try {
+    await enable(scheduler, { mode: 'execute', concurrency: 2 })
+    const result = await settled(scheduler)
+    assert.deepEqual(seen, ['a', 'b'])
+    assert.deepEqual(result.items.map(x => x.state), ['dispatched', 'dispatched'])
+    assert.equal(result.working, 2)
+    assert.equal(result.capacityHold, undefined)
+  } finally { scheduler.stop() }
+})
+
+test('execute: terminal match survives restart; another working terminal without ID still fills a slot', async () => {
+  let agents: unknown[] = []
+  const { scheduler, restore, seen } = terminalHarness(seen => ({
+    terminal: liveTerminal, agents: seen.length && agents.length === 0 ? [{ ...terminalAgent, orcaSessionId: null }] : agents
+  }))
+  try {
+    await enable(scheduler, { mode: 'execute', concurrency: 2 })
+    const result = await settled(scheduler)
+    assert.deepEqual(seen, ['a'])
+    assert.equal(result.sessionsKnown, true)
+    assert.equal(result.working, 1)
+    assert.ok(result.capacityHold)
+  } finally { scheduler.stop() }
+  const worker = restore()
+  try {
+    agents = [terminalAgent, { ...terminalAgent, orcaSessionId: null, paneKey: 'other:leaf' }]
+    await worker.start()
+    const full = await worker.status('team')
+    assert.equal(full.atCapacity, true)
+    assert.equal(full.capacityHold, undefined)
+    assert.deepEqual(seen, ['a'])
+    agents = [terminalAgent]
+    await worker.tick('team')
+    assert.deepEqual(seen, ['a', 'b'])
+  } finally { worker.stop() }
+})
+
+test('execute: terminal hold is not released by missing, mismatched or ambiguous Orca evidence', async () => {
+  const cases = [
+    { terminal: null, agents: [terminalAgent] },
+    { terminal: { ...liveTerminal, handle: 'term_other' }, agents: [terminalAgent] },
+    { terminal: { ...liveTerminal, executionHostId: 'remote' }, agents: [terminalAgent] },
+    { terminal: { ...liveTerminal, connected: false }, agents: [terminalAgent] },
+    { terminal: { ...liveTerminal, orphaned: true }, agents: [terminalAgent] },
+    { terminal: liveTerminal, agents: [{ ...terminalAgent, kind: 'chat' }] },
+    { terminal: liveTerminal, agents: [{ ...terminalAgent, worktreeId: 'other' }] },
+    { terminal: liveTerminal, agents: [{ ...terminalAgent, paneKey: 'tab:other' }] },
+    { terminal: liveTerminal, agents: [terminalAgent, { ...terminalAgent, orcaSessionId: 'other' }] },
+    { terminal: liveTerminal, agents: [terminalAgent], truncated: true }
+  ]
+  for (const evidence of cases) {
+    const { scheduler, seen, terminalReads } = terminalHarness(seen => seen.length ? evidence : { terminal: null, agents: [] })
+    try {
+      await enable(scheduler, { mode: 'execute' })
+      assert.ok((await settled(scheduler)).capacityHold)
+      assert.ok((await scheduler.tick('team')).capacityHold)
+      assert.deepEqual(seen, ['a'])
+      assert.equal(terminalReads(), 2)
+    } finally { scheduler.stop() }
+  }
+})
+
+test('execute: terminal observation cannot clear a hold whose credentials changed during the read', async () => {
+  const key = 'auto-repair.capacity.v1'
+  const { scheduler, store, seen } = terminalHarness((seen, command): { terminal: unknown; agents: unknown[] } => {
+    if (command === 'terminal') {
+      const hold = store.get(key) as { token: string; terminalHandle: string }
+      assert.equal(hold.terminalHandle, 'term_fixture')
+      store.set(key, { ...hold, terminalHandle: 'term_replaced' })
+    }
+    return { terminal: liveTerminal, agents: seen.length ? [terminalAgent] : [] }
+  })
+  try {
+    await enable(scheduler, { mode: 'execute' })
+    const result = await settled(scheduler)
+    assert.deepEqual(seen, ['a'])
+    assert.match(result.lastError, /占用已变化/)
+    assert.deepEqual(store.get(key), { token: result.capacityHold, terminalHandle: 'term_replaced' })
+  } finally { scheduler.stop() }
+})
+
+test('execute: terminal reuse cannot be reconciled even if its previous agent appears in the list', async () => {
+  const { scheduler, seen, terminalReads } = terminalHarness(seen => ({
+    terminal: liveTerminal, agents: seen.length ? [terminalAgent] : []
+  }), { ...terminalLaunch, receipt: { ...terminalLaunch.receipt, reason: 'reused_terminal' } })
+  try {
+    await enable(scheduler, { mode: 'execute' })
+    assert.ok((await settled(scheduler)).capacityHold)
+    assert.ok((await scheduler.tick('team')).capacityHold)
+    assert.deepEqual(seen, ['a'])
+    assert.equal(terminalReads(), 0)
+  } finally { scheduler.stop() }
+})
+
 test('execute: unknown receipt blocks subsequent Bug across restart, until explicit reconciliation while paused', async () => {
   const seen: string[] = []
   const source = { id: 'p', name: 'Sidus Link Pro' }
   const {scheduler,restore} = harness([{items:['a','b'].map((id,i)=>task(id,i,source)),nextCursor:null}],{
     launch: async (_,id) => seen.includes(id) ? 'unknown' : 'none',
     dispatch: async input => {
-      await input.beforeStart(); await input.beforeLaunch()
+      await input.beforeStart('local'); await input.beforeLaunch('local')
       seen.push(input.task.id)
       return {state:'unknown'}
     }
@@ -587,8 +891,8 @@ test('execute: truncated inventory, capacity change or pause during preflight pr
       dispatch:async input=>{
         preflights++
         entered.resolve(); await release.promise
-        await input.beforeStart(); writes++
-        await input.beforeLaunch()
+        await input.beforeStart('local'); writes++
+        await input.beforeLaunch('local')
         return {state:'sent',sessionId:'a'}
       }
     })
@@ -614,8 +918,8 @@ test('execute: a Bug needing manual fields does not starve later eligible Bugs',
     dispatch: async input => {
       inspected.push(input.task.id)
       if (input.task.id !== 'c') throw new AppError('input', '缺少必填字段。')
-      await input.beforeStart()
-      await input.beforeLaunch()
+      await input.beforeStart('local')
+      await input.beforeLaunch('local')
       return { state: 'terminal' }
     }
   })
@@ -650,9 +954,9 @@ test('execute: pause fences a pending dispatch even when saving the pause fails'
     dispatch: async (input: Parameters<AutoRepairDependencies['dispatch']>[0]) => {
       reached.resolve()
       await release.promise
-      await input.beforeStart()
+      await input.beforeStart('local')
       writes++
-      await input.beforeLaunch()
+      await input.beforeLaunch('local')
       return { state: 'sent' as const, sessionId: 's' }
     }
   }
