@@ -13,8 +13,7 @@ const statusTones: Record<string, string> = {
   '已关闭': 'closed',
   '重新打开': 'reopened'
 }
-function bugStatus(task: Task): HTMLElement {
-  const name = task.status.name.trim() || '未知状态'
+function bugStatus(name: string): HTMLElement {
   return el('span', `implementation-status status-${statusTones[name] ?? 'unknown'}`, name)
 }
 
@@ -81,16 +80,18 @@ export class ImplementationView {
       detail.setAttribute('aria-label', `查看 Bug #${task.number} ${task.name} 的详情`)
       detail.append(el('span', 'bug-item-title', task.name))
       const progress = report ? repairProgress(report) : record.state === 'sent' ? '等待修复回执' : '启动结果待核实'
-      const update = button('更新状态', () => this.openDetail(task, true))
+      const status = task.status.name.trim() || '未知状态'
+      const closed = status === '关闭' || status === '已关闭'
+      const update = closed ? null : button('更新状态', () => this.openDetail(task, true))
       const recordRow = el('tr', 'bug-table-row',
         el('td', 'bug-table-number', `#${task.number}`),
         el('td', 'bug-table-title', detail),
-        el('td', '', bugStatus(task)),
+        el('td', '', bugStatus(status)),
         el('td', 'implementation-progress', progress,
           reportError ? el('span', 'implementation-receipt-error', '回执异常，请查看详情') : null),
         el('td', '', update))
       recordRow.addEventListener('click', event => {
-        if (!detail.contains(event.target as Node) && !update.contains(event.target as Node)) detail.click()
+        if (!detail.contains(event.target as Node) && !update?.contains(event.target as Node)) detail.click()
       })
       return recordRow
     })
